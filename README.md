@@ -2,7 +2,7 @@
 
 AI architectural render enhancement, multi-object visual editing, local `1:1` masked inpainting, multi-camera batching, render queueing, and non-destructive PSD layer compositing directly inside **Autodesk 3ds Max** (`V-Ray`, `Corona`, and `Viewport`).
 
-## Highlights (v1.4-beta2)
+## Highlights (v1.5)
 - **Multi-Provider AI Engine**:
   - **Google Gemini API** (Nano Banana 3, Nano Banana 2.1, Nano Banana Pro — up to 8K)
   - **RunningHub API** (Nano Banana 3 Edit & Upsample, Nano Banana 2.1 Official, Nano Banana 2 Lite)
