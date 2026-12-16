@@ -3570,7 +3570,7 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
             with patch.object(cfg_mod, "get_default_ini_path", return_value=ini):
                 win = PortalAIWindow()
                 win.config.output_folder = os.path.join(tmp, "out")
-                win.config.api_key = "test-gem-key"
+                win.config.gemini_api_key = "test-gem-key"
                 win.config.runninghub_api_key = "test-rh-key"
 
                 # Verify per-model API key selection works when mixing providers in queue

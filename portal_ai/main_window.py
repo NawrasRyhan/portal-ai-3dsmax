@@ -5454,7 +5454,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             return self.config.runninghub_api_key.strip()
         if model == ANTIGRAVITY_CLI_MODEL or is_gflow_model(model):
             return ""
-        return self.config.api_key.strip()
+        return self.config.gemini_api_key.strip()
 
     def _record_finished_job(
         self,
