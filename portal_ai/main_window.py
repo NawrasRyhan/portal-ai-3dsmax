@@ -6017,7 +6017,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self.preview_canvas.clear_segment_map()
 
         base = sanitize_base_name(self.config.base_name)
-        suffix = f"_{used_res}" if (job.get("upscale_mode") and (used_res := str(meta.get("resolution", job.get("resolution", "4K")))) in ("4K", "8K")) else ""
+        upscale_res = str(meta.get("resolution", job.get("resolution", "4K")))
+        suffix = f"_{upscale_res}" if (job.get("upscale_mode") and upscale_res in ("2K", "4K", "8K")) else ""
         if edit_kind in ("cutout", "decompose", "map"):
             suffix = f"_{edit_kind}"
         elif job.get("camera_name"):

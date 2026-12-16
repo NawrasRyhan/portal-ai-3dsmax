@@ -3882,6 +3882,21 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
                 app.processEvents()
                 win.close()
 
+    def test_all_portal_ai_modules_parse_under_python_37_for_3dsmax_2021(self):
+        import ast
+        import glob
+
+        pkg_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "portal_ai")
+        py_files = sorted(glob.glob(os.path.join(pkg_dir, "*.py")))
+        self.assertGreaterEqual(len(py_files), 20)
+        for path in py_files:
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                src = fh.read()
+            try:
+                ast.parse(src, filename=path, feature_version=(3, 7))
+            except SyntaxError as exc:
+                self.fail(f"{os.path.basename(path)}:{exc.lineno} incompatible with Python 3.7 (3ds Max 2021): {exc.msg}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
