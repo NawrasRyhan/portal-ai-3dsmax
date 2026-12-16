@@ -22,13 +22,18 @@ _ICON_CACHE: Dict[Tuple[str, str], QtGui.QIcon] = {}
 _CACHE_HOOKED = False
 
 
+def _clear_icon_cache() -> None:
+    _ICON_CACHE.clear()
+
+
 def _ensure_cache_cleanup_hook() -> None:
     global _CACHE_HOOKED
     if _CACHE_HOOKED:
         return
     app = QtWidgets.QApplication.instance()
     if app is not None:
-        app.aboutToQuit.connect(_ICON_CACHE.clear)
+        # Use a Python function (not bound dict.clear) — PySide2 hashes slot.__self__ on connect
+        app.aboutToQuit.connect(_clear_icon_cache)
         _CACHE_HOOKED = True
 
 
