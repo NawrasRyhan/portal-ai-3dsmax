@@ -151,16 +151,18 @@ def fetch_latest_release(
     repo: str = GITHUB_REPO,
     *,
     timeout_s: float = 6.0,
+    no_cache: bool = False,
 ) -> Optional[ReleaseInfo]:
     """Fetch the newest non-draft GitHub Release (supports both stable and beta tags)."""
     api_url = f"https://api.github.com/repos/{repo}/releases?per_page=10"
-    req = urllib.request.Request(
-        api_url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"PortalAI-3dsMax/{__version__}",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"PortalAI-3dsMax/{__version__}",
+    }
+    if no_cache:
+        headers["Cache-Control"] = "no-cache"
+        headers["Pragma"] = "no-cache"
+    req = urllib.request.Request(api_url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
     data = json.loads(raw)
@@ -251,14 +253,15 @@ class UpdateCheckWorker(QtCore.QObject):
 
     finished = Signal(object, str)  # ReleaseInfo | None, error_message
 
-    def __init__(self, repo: str = GITHUB_REPO) -> None:
+    def __init__(self, repo: str = GITHUB_REPO, *, no_cache: bool = False) -> None:
         super().__init__()
         self._repo = repo
+        self._no_cache = bool(no_cache)
 
     @Slot()
     def run(self) -> None:
         try:
-            rel = fetch_latest_release(self._repo)
+            rel = fetch_latest_release(self._repo, no_cache=self._no_cache)
             self.finished.emit(rel, "")
         except Exception as exc:
             self.finished.emit(None, str(exc))

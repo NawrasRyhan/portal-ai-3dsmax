@@ -3738,7 +3738,33 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
                             self.assertEqual(dpi.dp(0), 0)
                             self.assertTrue(len(styles.get_dark_stylesheet()) > 100)
 
-            # 5. Off-screen saved geometry is clamped back onto current visible screen
+            # 5. Closing window clears _WINDOW_INSTANCE and launch() recreates cleanly on scale change
+            with tempfile.TemporaryDirectory() as tmp:
+                ini = os.path.join(tmp, "portal_ai.ini")
+                with patch.object(cfg_mod, "get_default_ini_path", return_value=ini), \
+                     patch.dict(os.environ, {"PORTAL_AI_UI_SCALE": ""}, clear=False):
+                    import portal_ai as _pkg
+                    from portal_ai.main_window import PortalAIWindow
+
+                    dpi.set_user_scale_override("0.5")
+                    cfg = cfg_mod.PortalAIConfig()
+                    cfg.ui_scale = "0.5"
+                    cfg.save()
+                    w_old = PortalAIWindow()
+                    self.assertEqual(w_old._applied_ui_scale, 0.5)
+                    _pkg._WINDOW_INSTANCE = w_old
+
+                    # Update config to 1.25 -> launch() must replace stale 0.5 window with 1.25 window
+                    cfg.ui_scale = "1.25"
+                    cfg.save()
+                    with patch("portal_ai.qt_compat.get_max_main_window", return_value=None):
+                        w_new = _pkg.launch()
+                    self.assertIsNot(w_new, w_old)
+                    self.assertEqual(w_new._applied_ui_scale, 1.25)
+                    w_new.close()
+                    self.assertIsNone(_pkg._WINDOW_INSTANCE)
+
+            # 6. Off-screen saved geometry is clamped back onto current visible screen
             w2 = QtWidgets.QWidget()
 
             def _fake_restore(_raw):
@@ -3793,29 +3819,29 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
 
         # 3. Release selection skips drafts and finds .mzp asset
         sample = [
-            {"draft": True, "tag_name": "v9.9", "assets": []},
+            {"draft": True, "tag_name": "v99.0", "assets": []},
             {
                 "draft": False,
                 "prerelease": False,
-                "tag_name": "v1.5",
-                "name": "Portal AI v1.5",
+                "tag_name": "v9.5",
+                "name": "Portal AI v9.5",
                 "body": "## Changes\n- Added GitHub auto-updater",
-                "html_url": f"https://github.com/{updater.GITHUB_REPO}/releases/tag/v1.5",
+                "html_url": f"https://github.com/{updater.GITHUB_REPO}/releases/tag/v9.5",
                 "published_at": "2026-12-20T10:00:00Z",
                 "assets": [
                     {
-                        "name": "PortalAI_v1.5.mzp",
+                        "name": "PortalAI_v9.5.mzp",
                         "size": 210000,
-                        "browser_download_url": f"https://github.com/{updater.GITHUB_REPO}/releases/download/v1.5/PortalAI_v1.5.mzp",
+                        "browser_download_url": f"https://github.com/{updater.GITHUB_REPO}/releases/download/v9.5/PortalAI_v9.5.mzp",
                     }
                 ],
             },
         ]
         rel = updater._pick_best_release(sample)
         self.assertIsNotNone(rel)
-        self.assertEqual(rel.version, "1.5")
-        self.assertEqual(rel.mzp_name, "PortalAI_v1.5.mzp")
-        self.assertTrue(rel.mzp_url.endswith("PortalAI_v1.5.mzp"))
+        self.assertEqual(rel.version, "9.5")
+        self.assertEqual(rel.mzp_name, "PortalAI_v9.5.mzp")
+        self.assertTrue(rel.mzp_url.endswith("PortalAI_v9.5.mzp"))
 
         # 4. MZP installer fixes (invalidate_caches, explicit macro overwrite, safe version float)
         install_ms = build_mzp._build_install_ms("1.4-beta2")
@@ -3843,16 +3869,16 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
                 self.assertFalse(win.update_pill_btn.isVisible())
                 win._on_update_check_finished(rel, "")
                 self.assertFalse(win.update_pill_btn.isHidden())
-                self.assertEqual(win.update_pill_btn.text(), "↑ v1.5")
+                self.assertEqual(win.update_pill_btn.text(), "↑ v9.5")
 
                 dlg = updater.UpdateDialog(rel, current_version="1.4-beta2", in_3dsmax=True, parent=win)
                 self.assertTrue(dlg.install_btn.isEnabled())
                 self.assertTrue(dlg.download_only_btn.isEnabled())
                 dlg.close()
 
-                win._on_skip_update_version("1.5")
+                win._on_skip_update_version("9.5")
                 self.assertTrue(win.update_pill_btn.isHidden())
-                self.assertEqual(win.config.skipped_update_version, "1.5")
+                self.assertEqual(win.config.skipped_update_version, "9.5")
                 app.processEvents()
                 win.close()
 

@@ -7269,7 +7269,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self._set_status("Checking GitHub Releases for updates...")
 
         thread = QtCore.QThread()
-        worker = UpdateCheckWorker()
+        worker = UpdateCheckWorker(no_cache=bool(manual))
         worker.moveToThread(thread)
         _ACTIVE_THREADS.add(thread)
         self._update_thread = thread
@@ -7413,17 +7413,37 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         set_user_scale_override(self.config.ui_scale)
         new_scale = ui_scale()
         scale_changed = abs(new_scale - getattr(self, "_applied_ui_scale", new_scale)) > 0.005
-        if scale_changed:
-            self.setStyleSheet(get_dark_stylesheet())
         self._sync_model_resolution_constraints()
         self._update_cost_label()
         self._update_action_states()
         if scale_changed:
-            self._set_status(
-                f"Settings saved (UI Scale {int(round(new_scale * 100))}%) — reopen Portal AI to apply full layout."
-            )
+            if not self._is_busy():
+                self._set_status(f"Applying UI Scale {int(round(new_scale * 100))}%...")
+                QtCore.QTimer.singleShot(50, self._relaunch_for_scale_change)
+            else:
+                self._set_status(
+                    f"Settings saved (UI Scale {int(round(new_scale * 100))}%) — reopen Portal AI after active render finishes."
+                )
         else:
             self._set_status("Settings saved.")
+
+    @Slot()
+    def _relaunch_for_scale_change(self) -> None:
+        """Cleanly recreate PortalAIWindow so every widget, icon, and layout uses the new UI scale."""
+        if self._is_busy():
+            return
+        try:
+            import portal_ai as _pkg
+
+            if not self.isMaximized():
+                self._reset_geometry_on_close = True
+            if getattr(_pkg, "_WINDOW_INSTANCE", None) is self:
+                _pkg._WINDOW_INSTANCE = None
+            self.close()
+            self.deleteLater()
+            _pkg.launch()
+        except Exception as exc:
+            self._set_status(f"Saved UI Scale — please reopen Portal AI manually ({exc}).")
 
     @Slot(str)
     def _on_canvas_image_dropped(self, path: str) -> None:
@@ -7726,10 +7746,20 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self._remove_app_event_filter()
         self._prune_temp_cache_files()
         try:
-            geom_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
-            self.config.window_geometry = geom_b64
+            if getattr(self, "_reset_geometry_on_close", False):
+                self.config.window_geometry = ""
+            else:
+                geom_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
+                self.config.window_geometry = geom_b64
             self.config.last_prompt = self.prompt_edit.toPlainText()
             self.config.save()
+        except Exception:
+            pass
+        try:
+            import portal_ai as _pkg
+
+            if getattr(_pkg, "_WINDOW_INSTANCE", None) is self:
+                _pkg._WINDOW_INSTANCE = None
         except Exception:
             pass
         super().closeEvent(event)

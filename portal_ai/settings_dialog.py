@@ -257,7 +257,7 @@ class SettingsDialog(QtWidgets.QDialog):
         cost_lay.addLayout(spend_btns)
         stor_lay.addWidget(cost_card)
         stor_lay.addStretch(1)
-        self.tabs.addTab(stor_tab, "Storage & Cost")
+        self.tabs.addTab(stor_tab, "Storage && Cost")
 
         # ---- Footer buttons ----
         foot = QtWidgets.QHBoxLayout()
