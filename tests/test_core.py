@@ -3901,6 +3901,37 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
             if bad_connect.search(src):
                 self.fail(f"{os.path.basename(path)} connects bound dict.clear to a Qt signal (crashes PySide2)")
 
+    def test_gemini_worker_runninghub_branch_dispatches_aspect_ratio(self):
+        from unittest.mock import patch
+        from portal_ai.gemini_client import GeminiWorker
+
+        captured = {}
+
+        def _fake_rh(**kwargs):
+            captured.update(kwargs)
+            return b"\x89PNG\r\n\x1a\nfake", ".png", {"model": kwargs.get("model"), "resolution": "2K"}
+
+        worker = GeminiWorker(
+            api_key="rh-test-key",
+            image_png_bytes=b"\x89PNG\r\n\x1a\nin",
+            user_prompt="Modern villa interior",
+            photorealism=True,
+            model="rh:nano-banana-3",
+            resolution="2K",
+            width=1920,
+            height=1080,
+        )
+        got = []
+        errs = []
+        worker.succeeded.connect(lambda b, e, m: got.append((b, e, m)))
+        worker.failed.connect(lambda msg: errs.append(msg))
+        with patch("portal_ai.runninghub_client.generate_via_runninghub", side_effect=_fake_rh):
+            worker.run()
+        self.assertEqual(errs, [])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(captured.get("aspect_ratio"), "16:9")
+        self.assertEqual(captured.get("model"), "rh:nano-banana-3")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

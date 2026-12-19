@@ -722,7 +722,7 @@ class GeminiWorker(QtCore.QObject):
                     bool(kw.get("photorealism", True)),
                     raw_prompt=bool(kw.get("raw_prompt", False)),
                 )
-                ratio = match_aspect_ratio(
+                ratio = select_aspect_ratio(
                     int(kw.get("width", 1024) or 1024),
                     int(kw.get("height", 1024) or 1024),
                     model="gemini-nano-banana-3"
