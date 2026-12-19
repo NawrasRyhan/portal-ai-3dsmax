@@ -3932,6 +3932,47 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
         self.assertEqual(captured.get("aspect_ratio"), "16:9")
         self.assertEqual(captured.get("model"), "rh:nano-banana-3")
 
+    def test_composite_flat_with_contours_without_numpy_qt_fallback(self):
+        from unittest.mock import patch
+        from portal_ai import renderer_bridge as rb
+        from portal_ai.qt_compat import QtGui
+
+        flat = QtGui.QImage(64, 64, QtGui.QImage.Format_RGB888)
+        flat.fill(QtGui.QColor(220, 210, 200))
+        objid = QtGui.QImage(64, 64, QtGui.QImage.Format_RGB888)
+        objid.fill(QtGui.QColor(200, 180, 160))
+        p = QtGui.QPainter(objid)
+        p.fillRect(16, 16, 20, 20, QtGui.QColor(60, 120, 210))
+        p.fillRect(40, 16, 16, 20, QtGui.QColor(200, 180, 255))
+        p.end()
+
+        with patch.object(rb, "_HAS_NUMPY", False):
+            out = rb.composite_flat_with_contours(
+                flat,
+                objid,
+                None,
+                id_strength=0.8,
+                id_threshold=8.0,
+                id_contrast=24.0,
+                thickness=1,
+                line_color_hex="#101014",
+            )
+            # Interior stays untouched flat color
+            self.assertEqual(out.pixelColor(25, 25).getRgb()[:3], (220, 210, 200))
+            # Both multi-channel and pure-blue object borders draw crisp dark contour hairlines
+            self.assertLess(out.pixelColor(15, 25).red(), 100)
+            self.assertLess(out.pixelColor(39, 25).red(), 100)
+
+            # Thickness=2 dilates contour by 1px into neighboring pixel
+            out2 = rb.composite_flat_with_contours(
+                flat, objid, None, id_strength=0.8, thickness=2, line_color_hex="#101014"
+            )
+            self.assertLess(out2.pixelColor(16, 25).red(), 100)
+
+            # Strength=0 leaves image unchanged
+            out0 = rb.composite_flat_with_contours(flat, objid, None, id_strength=0.0)
+            self.assertEqual(out0.pixelColor(15, 25).getRgb()[:3], (220, 210, 200))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

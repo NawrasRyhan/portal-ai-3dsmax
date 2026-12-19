@@ -767,6 +767,131 @@ def _crop_to_safe_frame(
     return cropped
 
 
+def _qt_edge_map(img: QtGui.QImage, target_size: QtCore.QSize) -> QtGui.QImage:
+    """Compute 1px forward-difference edge magnitude via C++ QPainter (zero NumPy)."""
+    src = (
+        img
+        if img.size() == target_size
+        else img.scaled(target_size, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+    ).convertToFormat(QtGui.QImage.Format_RGB32)
+    w, h = src.width(), src.height()
+
+    dx = src.copy()
+    p = QtGui.QPainter(dx)
+    p.setCompositionMode(QtGui.QPainter.CompositionMode_Difference)
+    p.drawImage(-1, 0, src)
+    p.fillRect(w - 1, 0, 1, h, QtGui.QColor(0, 0, 0))
+    p.end()
+
+    dy = src.copy()
+    p = QtGui.QPainter(dy)
+    p.setCompositionMode(QtGui.QPainter.CompositionMode_Difference)
+    p.drawImage(0, -1, src)
+    p.fillRect(0, h - 1, w, 1, QtGui.QColor(0, 0, 0))
+    p.end()
+
+    p = QtGui.QPainter(dx)
+    p.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
+    p.drawImage(0, 0, dy)
+    p.end()
+    return dx
+
+
+def _qt_edges_to_overlay(
+    edge_rgb: QtGui.QImage,
+    *,
+    strength: float,
+    threshold: float,
+    contrast: float,
+    thickness: int,
+    line_rgb: Tuple[int, int, int],
+) -> QtGui.QImage:
+    """Map an RGB edge magnitude image into a tinted Indexed8 alpha overlay via LUT."""
+    w, h = edge_rgb.width(), edge_rgb.height()
+    if int(thickness) >= 2 and w >= 2 and h >= 2:
+        dil = edge_rgb.copy()
+        p = QtGui.QPainter(dil)
+        p.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
+        p.drawImage(1, 0, edge_rgb)
+        p.drawImage(0, 1, edge_rgb)
+        p.end()
+        edge_rgb = dil
+
+    gray = edge_rgb.convertToFormat(QtGui.QImage.Format_Grayscale8)
+    # Grayscale luminance attenuates single-channel jumps relative to RGB channel-max
+    t_eff = max(0.0, float(threshold) * 0.55)
+    r_eff = max(1.0, float(contrast) * 0.55)
+    s_clamped = max(0.0, min(1.0, float(strength)))
+    lr, lg, lb = line_rgb
+    lut = [
+        QtGui.qRgba(
+            lr,
+            lg,
+            lb,
+            int(round(max(0.0, min(1.0, (v - t_eff) / r_eff)) * s_clamped * 255.0)),
+        )
+        for v in range(256)
+    ]
+
+    bpl = gray.bytesPerLine()
+    raw = bytes(qimage_readonly_view(gray))[: bpl * h]
+    overlay = QtGui.QImage(raw, w, h, bpl, QtGui.QImage.Format_Indexed8).copy()
+    overlay.setColorTable(lut)
+    return overlay
+
+
+def _composite_flat_with_contours_qt(
+    rgb_img: QtGui.QImage,
+    objid_img: Optional[QtGui.QImage],
+    clay_img: Optional[QtGui.QImage],
+    *,
+    id_strength: float,
+    clay_strength: float,
+    id_threshold: float,
+    id_contrast: float,
+    thickness: int,
+    line_color_hex: str,
+) -> QtGui.QImage:
+    """Pure-Qt C++ fallback for contour compositing on 3ds Max installs without NumPy."""
+    size = rgb_img.size()
+    line_rgb = _parse_hex_rgb(line_color_hex)
+    out = rgb_img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+    p = QtGui.QPainter(out)
+    p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
+    try:
+        if objid_img is not None and not objid_img.isNull() and float(id_strength) > 0.0:
+            id_edges = _qt_edge_map(objid_img, size)
+            p.drawImage(
+                0,
+                0,
+                _qt_edges_to_overlay(
+                    id_edges,
+                    strength=id_strength,
+                    threshold=id_threshold,
+                    contrast=id_contrast,
+                    thickness=thickness,
+                    line_rgb=line_rgb,
+                ),
+            )
+        if clay_img is not None and not clay_img.isNull() and float(clay_strength) > 0.0:
+            clay_edges = _qt_edge_map(clay_img, size)
+            p.drawImage(
+                0,
+                0,
+                _qt_edges_to_overlay(
+                    clay_edges,
+                    strength=clay_strength,
+                    threshold=11.0,
+                    contrast=28.0,
+                    thickness=thickness,
+                    line_rgb=line_rgb,
+                ),
+            )
+    finally:
+        p.end()
+    return out.convertToFormat(QtGui.QImage.Format_RGB888)
+
+
 def composite_flat_with_contours(
     flat_img: QtGui.QImage,
     objid_img: Optional[QtGui.QImage],
@@ -787,13 +912,26 @@ def composite_flat_with_contours(
     """
     if flat_img.isNull():
         raise ValueError("Flat viewport image is null.")
-    if not _HAS_NUMPY or (objid_img is None and clay_img is None):
+    if objid_img is None and clay_img is None:
         return flat_img.convertToFormat(QtGui.QImage.Format_RGB888)
 
     rgb_img = flat_img.convertToFormat(QtGui.QImage.Format_RGB888)
     w, h = rgb_img.width(), rgb_img.height()
     if w < 2 or h < 2:
         return rgb_img
+
+    if not _HAS_NUMPY:
+        return _composite_flat_with_contours_qt(
+            rgb_img,
+            objid_img,
+            clay_img,
+            id_strength=id_strength,
+            clay_strength=clay_strength,
+            id_threshold=id_threshold,
+            id_contrast=id_contrast,
+            thickness=thickness,
+            line_color_hex=line_color_hex,
+        )
 
     def _to_rgb_i16(img: QtGui.QImage) -> "np.ndarray":
         scaled = (
