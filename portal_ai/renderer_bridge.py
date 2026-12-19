@@ -1065,6 +1065,21 @@ def _grab_clean_viewport_passes(
 
     has_vbm = hasattr(rt, "ViewportButtonMgr")
     prev_vbm = bool(rt.ViewportButtonMgr.EnableButtons) if has_vbm else None
+    has_viewcube = hasattr(rt, "ViewCubeOps")
+    try:
+        prev_viewcube = bool(rt.ViewCubeOps.Visibility) if has_viewcube else None
+    except Exception:
+        prev_viewcube = None
+    has_maxops_axis = hasattr(rt, "maxOps") and hasattr(rt.maxOps, "showWorldAxis")
+    try:
+        prev_world_axis = bool(rt.maxOps.showWorldAxis) if has_maxops_axis else None
+    except Exception:
+        prev_world_axis = None
+    has_prefs_gizmo = hasattr(rt, "preferences") and hasattr(rt.preferences, "useTransformGizmos")
+    try:
+        prev_transform_gizmo = bool(rt.preferences.useTransformGizmos) if has_prefs_gizmo else None
+    except Exception:
+        prev_transform_gizmo = None
     prev_safe_frames = bool(rt.displaySafeFrames)
 
     saved = {
@@ -1137,6 +1152,12 @@ def _grab_clean_viewport_passes(
             with _redraw_disabled():
                 if has_vbm:
                     rt.ViewportButtonMgr.EnableButtons = False
+                if prev_viewcube is not None:
+                    _safe_restore(lambda: setattr(rt.ViewCubeOps, "Visibility", False))
+                if prev_world_axis is not None:
+                    _safe_restore(lambda: setattr(rt.maxOps, "showWorldAxis", False))
+                if prev_transform_gizmo is not None:
+                    _safe_restore(lambda: setattr(rt.preferences, "useTransformGizmos", False))
                 rt.viewport.setGridVisibility(active_vp, False)
                 vws.ShowSelectionBracketsEnabled = False
                 vws.ShadeSelectedFacesEnabled = False
@@ -1192,6 +1213,14 @@ def _grab_clean_viewport_passes(
             with _redraw_disabled():
                 if has_vbm and prev_vbm is not None:
                     _safe_restore(lambda: setattr(rt.ViewportButtonMgr, "EnableButtons", prev_vbm))
+                if prev_viewcube is not None:
+                    _safe_restore(lambda: setattr(rt.ViewCubeOps, "Visibility", prev_viewcube))
+                if prev_world_axis is not None:
+                    _safe_restore(lambda: setattr(rt.maxOps, "showWorldAxis", prev_world_axis))
+                if prev_transform_gizmo is not None:
+                    _safe_restore(
+                        lambda: setattr(rt.preferences, "useTransformGizmos", prev_transform_gizmo)
+                    )
                 if visual_style_changed:
                     _safe_restore(lambda: setattr(vws, "VisualStyleMode", saved["visual_style"]))
                 for attr, key in (
@@ -1228,9 +1257,9 @@ def _grab_clean_viewport_passes(
             except OSError:
                 pass
 
-    if crop_safe and prev_safe_frames:
+    if crop_safe:
         rw, rh = _get_effective_render_aspect_size(rt)
-        border_px = _safe_frame_border_px(rt, color_img or objid_img)
+        border_px = _safe_frame_border_px(rt, color_img or objid_img) if prev_safe_frames else 0
         if color_img is not None:
             color_img = _crop_to_safe_frame(color_img, rw, rh, border_px=border_px)
         if objid_img is not None:
@@ -1331,9 +1360,9 @@ def grab_viewport(
     if img.hasAlphaChannel():
         img = img.convertToFormat(QtGui.QImage.Format_RGB888)
 
-    if crop_safe and bool(rt.displaySafeFrames):
+    if crop_safe:
         rw, rh = _get_effective_render_aspect_size(rt)
-        border_px = _safe_frame_border_px(rt, img)
+        border_px = _safe_frame_border_px(rt, img) if bool(rt.displaySafeFrames) else 0
         cropped = _crop_to_safe_frame(img, rw, rh, border_px=border_px)
         if not cropped.isNull() and cropped.size() != img.size():
             img = cropped
