@@ -2538,7 +2538,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self.config.contour_strength = max(0.0, min(1.0, float(cs.strength)))
         self.config.contour_threshold = max(1.0, min(40.0, float(cs.threshold)))
         self.config.contour_contrast = max(5.0, min(60.0, float(cs.contrast)))
-        self.config.contour_thickness = 2 if int(cs.thickness) >= 2 else 1
+        self.config.contour_thickness = max(1, min(10, int(cs.thickness)))
         self.config.contour_color = (cs.color_hex or "#202026").upper()
         self.config.contour_keep_splines = bool(cs.keep_splines)
         self.config.contour_viewport_ao = bool(cs.viewport_ao)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.5.6"
+__version__ = "1.5.7"
 
 _WINDOW_INSTANCE = None
 

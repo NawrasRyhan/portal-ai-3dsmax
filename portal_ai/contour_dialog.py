@@ -71,19 +71,15 @@ class ContourSettingsDialog(QtWidgets.QDialog):
         grid.addWidget(self.contrast_slider, 2, 1)
         grid.addWidget(self.contrast_val_lbl, 2, 2)
 
-        # Thickness (1px / 2px)
+        # Thickness (1..10 px)
         grid.addWidget(QtWidgets.QLabel("Thickness"), 3, 0)
-        thick_row = QtWidgets.QHBoxLayout()
-        thick_row.setSpacing(6)
-        self.thick_1_btn = QtWidgets.QPushButton("1 px")
-        self.thick_1_btn.setObjectName("AccentToggle")
-        self.thick_1_btn.setCheckable(True)
-        self.thick_2_btn = QtWidgets.QPushButton("2 px")
-        self.thick_2_btn.setObjectName("AccentToggle")
-        self.thick_2_btn.setCheckable(True)
-        thick_row.addWidget(self.thick_1_btn, 1)
-        thick_row.addWidget(self.thick_2_btn, 1)
-        grid.addLayout(thick_row, 3, 1, 1, 2)
+        self.thickness_slider = QtWidgets.QSlider(Qt.Horizontal)
+        self.thickness_slider.setRange(1, 10)
+        self.thickness_val_lbl = QtWidgets.QLabel("1 px")
+        self.thickness_val_lbl.setFixedWidth(dp(36))
+        self.thickness_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        grid.addWidget(self.thickness_slider, 3, 1)
+        grid.addWidget(self.thickness_val_lbl, 3, 2)
 
         # Color swatch
         grid.addWidget(QtWidgets.QLabel("Color"), 4, 0)
@@ -148,8 +144,7 @@ class ContourSettingsDialog(QtWidgets.QDialog):
         self.strength_slider.valueChanged.connect(self._on_control_changed)
         self.threshold_slider.valueChanged.connect(self._on_control_changed)
         self.contrast_slider.valueChanged.connect(self._on_control_changed)
-        self.thick_1_btn.clicked.connect(lambda: self._select_thickness(1))
-        self.thick_2_btn.clicked.connect(lambda: self._select_thickness(2))
+        self.thickness_slider.valueChanged.connect(self._on_control_changed)
         self.color_btn.clicked.connect(self._on_pick_color)
         self.keep_splines_chk.toggled.connect(self._on_control_changed)
         self.viewport_ao_chk.toggled.connect(self._on_control_changed)
@@ -179,12 +174,7 @@ class ContourSettingsDialog(QtWidgets.QDialog):
         self.strength_val_lbl.setText(f"{self.strength_slider.value()}%")
         self.threshold_val_lbl.setText(str(self.threshold_slider.value()))
         self.contrast_val_lbl.setText(str(self.contrast_slider.value()))
-
-    def _select_thickness(self, px: int) -> None:
-        self.thick_1_btn.setChecked(px <= 1)
-        self.thick_2_btn.setChecked(px >= 2)
-        if not self._loading:
-            self._emit_settings()
+        self.thickness_val_lbl.setText(f"{self.thickness_slider.value()} px")
 
     @Slot()
     def _on_pick_color(self) -> None:
@@ -215,7 +205,7 @@ class ContourSettingsDialog(QtWidgets.QDialog):
             strength=round(self.strength_slider.value() / 100.0, 2),
             threshold=float(self.threshold_slider.value()),
             contrast=float(self.contrast_slider.value()),
-            thickness=2 if self.thick_2_btn.isChecked() else 1,
+            thickness=max(1, min(10, int(self.thickness_slider.value()))),
             color_hex=self._color_hex.upper(),
             keep_splines=self.keep_splines_chk.isChecked(),
             viewport_ao=self.viewport_ao_chk.isChecked(),
@@ -228,8 +218,7 @@ class ContourSettingsDialog(QtWidgets.QDialog):
             self.strength_slider.setValue(max(0, min(100, int(round(cs.strength * 100)))))
             self.threshold_slider.setValue(max(1, min(40, int(round(cs.threshold)))))
             self.contrast_slider.setValue(max(5, min(60, int(round(cs.contrast)))))
-            self.thick_1_btn.setChecked(int(cs.thickness) <= 1)
-            self.thick_2_btn.setChecked(int(cs.thickness) >= 2)
+            self.thickness_slider.setValue(max(1, min(10, int(cs.thickness))))
             col = QtGui.QColor(cs.color_hex or "#202026")
             self._color_hex = col.name().upper() if col.isValid() else "#202026"
             self._update_color_button()

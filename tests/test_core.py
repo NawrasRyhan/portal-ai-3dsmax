@@ -2825,15 +2825,18 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
             cfg2.contour_strength = 99.0
             cfg2.contour_threshold = -5.0
             cfg2.contour_contrast = 500.0
-            cfg2.contour_thickness = 9
+            cfg2.contour_thickness = 25
             cfg2.contour_color = "not_hex"
             cfg2.save()
             cfg3 = PortalAIConfig(ini_path=ini_path)
             self.assertAlmostEqual(cfg3.contour_strength, 1.0)
             self.assertAlmostEqual(cfg3.contour_threshold, 1.0)
             self.assertAlmostEqual(cfg3.contour_contrast, 60.0)
-            self.assertEqual(cfg3.contour_thickness, 2)
+            self.assertEqual(cfg3.contour_thickness, 10)
             self.assertEqual(cfg3.contour_color, "#202026")
+            cfg3.contour_thickness = 6
+            cfg3.save()
+            self.assertEqual(PortalAIConfig(ini_path=ini_path).contour_thickness, 6)
 
             # 2. composite_flat_with_contours respects strength, threshold, thickness=2, and custom color
             flat = _make_test_image(40, 40, QtGui.QColor(220, 220, 220))
@@ -3969,9 +3972,32 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
             )
             self.assertLess(out2.pixelColor(16, 25).red(), 100)
 
+            # Thickness=6 expands contour across 6px span ([-2..+3])
+            out6 = rb.composite_flat_with_contours(
+                flat, objid, None, id_strength=0.8, thickness=6, line_color_hex="#101014"
+            )
+            self.assertLess(out6.pixelColor(13, 25).red(), 100)
+            self.assertLess(out6.pixelColor(18, 25).red(), 100)
+
             # Strength=0 leaves image unchanged
             out0 = rb.composite_flat_with_contours(flat, objid, None, id_strength=0.0)
             self.assertEqual(out0.pixelColor(15, 25).getRgb()[:3], (220, 210, 200))
+
+        # Verify NumPy thickness=6 dilation too + ContourSettingsDialog 1..10px slider
+        out6_np = rb.composite_flat_with_contours(
+            flat, objid, None, id_strength=0.8, thickness=6, line_color_hex="#101014"
+        )
+        self.assertLess(out6_np.pixelColor(13, 25).red(), 100)
+        self.assertLess(out6_np.pixelColor(18, 25).red(), 100)
+
+        from portal_ai.contour_dialog import ContourSettingsDialog
+        dlg = ContourSettingsDialog()
+        self.assertEqual(dlg.thickness_slider.minimum(), 1)
+        self.assertEqual(dlg.thickness_slider.maximum(), 10)
+        dlg.thickness_slider.setValue(7)
+        self.assertEqual(dlg.current_settings().thickness, 7)
+        self.assertEqual(dlg.thickness_val_lbl.text(), "7 px")
+        dlg.close()
 
 
 if __name__ == "__main__":

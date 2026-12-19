@@ -396,7 +396,7 @@ class PortalAIConfig:
                 5.0, min(60.0, _safe_getfloat(cp, "Settings", "contour_contrast", 26.0))
             )
             thick_val = _safe_getint(cp, "Settings", "contour_thickness", 1)
-            self.contour_thickness = 2 if thick_val >= 2 else 1
+            self.contour_thickness = max(1, min(10, thick_val))
             raw_col = cp.get("Settings", "contour_color", fallback="#202026").strip()
             self.contour_color = (
                 raw_col.upper() if re.fullmatch(r"#[0-9A-Fa-f]{6}", raw_col) else "#202026"

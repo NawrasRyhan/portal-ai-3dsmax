@@ -808,14 +808,26 @@ def _qt_edges_to_overlay(
 ) -> QtGui.QImage:
     """Map an RGB edge magnitude image into a tinted Indexed8 alpha overlay via LUT."""
     w, h = edge_rgb.width(), edge_rgb.height()
-    if int(thickness) >= 2 and w >= 2 and h >= 2:
-        dil = edge_rgb.copy()
-        p = QtGui.QPainter(dil)
+    t = max(1, min(10, int(thickness)))
+    if t >= 2 and w >= 2 and h >= 2:
+        neg = (t - 1) // 2
+        pos = t // 2
+        # Separable 1D horizontal then vertical max dilation (fast C++ QPainter)
+        h_dil = edge_rgb.copy()
+        p = QtGui.QPainter(h_dil)
         p.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
-        p.drawImage(1, 0, edge_rgb)
-        p.drawImage(0, 1, edge_rgb)
+        for dx_off in range(-neg, pos + 1):
+            if dx_off != 0:
+                p.drawImage(dx_off, 0, edge_rgb)
         p.end()
-        edge_rgb = dil
+        v_dil = h_dil.copy()
+        p = QtGui.QPainter(v_dil)
+        p.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
+        for dy_off in range(-neg, pos + 1):
+            if dy_off != 0:
+                p.drawImage(0, dy_off, h_dil)
+        p.end()
+        edge_rgb = v_dil
 
     gray = edge_rgb.convertToFormat(QtGui.QImage.Format_Grayscale8)
     # Grayscale luminance attenuates single-channel jumps relative to RGB channel-max
@@ -982,11 +994,26 @@ def composite_flat_with_contours(
         contour = np.maximum(contour, clay_thin * float(clay_strength))
 
     contour = np.clip(contour, 0.0, 1.0)
-    if int(thickness) >= 2 and h >= 2 and w >= 2:
-        dilated = contour.copy()
-        dilated[:, 1:] = np.maximum(dilated[:, 1:], contour[:, :-1])
-        dilated[1:, :] = np.maximum(dilated[1:, :], contour[:-1, :])
-        contour = dilated
+    t = max(1, min(10, int(thickness)))
+    if t >= 2 and h >= 2 and w >= 2:
+        neg = (t - 1) // 2
+        pos = t // 2
+        # Separable 1D horizontal then vertical max dilation (centered for t>=3; +1 for t==2)
+        h_dil = contour.copy()
+        for k in range(1, pos + 1):
+            if k < w:
+                h_dil[:, k:] = np.maximum(h_dil[:, k:], contour[:, :-k])
+        for k in range(1, neg + 1):
+            if k < w:
+                h_dil[:, :-k] = np.maximum(h_dil[:, :-k], contour[:, k:])
+        v_dil = h_dil.copy()
+        for k in range(1, pos + 1):
+            if k < h:
+                v_dil[k:, :] = np.maximum(v_dil[k:, :], h_dil[:-k, :])
+        for k in range(1, neg + 1):
+            if k < h:
+                v_dil[:-k, :] = np.maximum(v_dil[:-k, :], h_dil[k:, :])
+        contour = v_dil
 
     r_stride = rgb_img.bytesPerLine()
     out_buf = np.array(
