@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .dpi import dp, fit_dialog_to_screen, scale_qss
 from .gemini_client import estimate_cost_usd
+from .mask_tools import compute_feather_px_from_bbox, compute_mask_bbox, crop_rect_from_bbox
 from .qt_compat import (
     Qt,
     QtCore,
@@ -525,6 +526,245 @@ def render_multi_edit_markup(
 
     painter.end()
     return annotated
+
+
+def _dilate_mask_qt(mask_rgb: QtGui.QImage, radius_px: int) -> QtGui.QImage:
+    """Fast pure-Qt separable 1D dilation using C++ QPainter CompositionMode_Lighten."""
+    r = max(0, int(radius_px))
+    if r <= 0 or mask_rgb.isNull():
+        return mask_rgb
+    step = 1 if r <= 6 else (2 if r <= 16 else max(2, r // 8))
+    offsets = list(range(-r, r + 1, step))
+    if r not in offsets:
+        offsets.append(r)
+    if -r not in offsets:
+        offsets.append(-r)
+
+    h_dil = mask_rgb.copy()
+    p = QtGui.QPainter(h_dil)
+    p.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
+    for dx in offsets:
+        if dx != 0:
+            p.drawImage(dx, 0, mask_rgb)
+    p.end()
+
+    v_dil = h_dil.copy()
+    p = QtGui.QPainter(v_dil)
+    p.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
+    for dy in offsets:
+        if dy != 0:
+            p.drawImage(0, dy, h_dil)
+    p.end()
+    return v_dil
+
+
+def compute_edit_ops_bbox(
+    image_size: QtCore.QSize,
+    ops: List[PendingEditOp],
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return the union pixel bbox (min_x, max_x, min_y, max_y) covering all Edit Studio ops."""
+    w, h = int(image_size.width()), int(image_size.height())
+    if w <= 0 or h <= 0 or not ops:
+        return None
+    min_x, min_y = w, h
+    max_x, max_y = -1, -1
+
+    def _expand(x0: float, y0: float, x1: float, y1: float) -> None:
+        nonlocal min_x, min_y, max_x, max_y
+        ix0 = max(0, min(w - 1, int(math.floor(x0))))
+        iy0 = max(0, min(h - 1, int(math.floor(y0))))
+        ix1 = max(0, min(w - 1, int(math.ceil(x1))))
+        iy1 = max(0, min(h - 1, int(math.ceil(y1))))
+        if ix1 >= ix0 and iy1 >= iy0:
+            min_x = min(min_x, ix0)
+            min_y = min(min_y, iy0)
+            max_x = max(max_x, ix1)
+            max_y = max(max_y, iy1)
+
+    for op in ops:
+        if op.mask_img is not None and not op.mask_img.isNull():
+            m = (
+                op.mask_img
+                if op.mask_img.size() == image_size
+                else op.mask_img.scaled(image_size, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            )
+            mb = compute_mask_bbox(m)
+            if mb is not None:
+                _expand(mb[0], mb[2], mb[1], mb[3])
+        if op.sel_box is not None and not op.sel_box.isEmpty():
+            r = op.sel_box
+            _expand(r.left(), r.top(), r.right(), r.bottom())
+        if op.kind == "move" and op.target_box is not None and not op.target_box.isEmpty():
+            r = op.target_box
+            if op.rotate_deg != 0:
+                ang = math.radians(abs(int(op.rotate_deg)))
+                c, s = abs(math.cos(ang)), abs(math.sin(ang))
+                hw = (r.width() * c + r.height() * s) * 0.5
+                hh = (r.width() * s + r.height() * c) * 0.5
+                cx, cy = r.center().x(), r.center().y()
+                _expand(cx - hw, cy - hh, cx + hw, cy + hh)
+            else:
+                _expand(r.left(), r.top(), r.right(), r.bottom())
+
+    if max_x < min_x or max_y < min_y:
+        return None
+    return min_x, max_x, min_y, max_y
+
+
+def compute_edit_ops_feather_px(
+    image_size: QtCore.QSize,
+    ops: List[PendingEditOp],
+    *,
+    feather_pct: float = 6.0,
+) -> int:
+    """Compute a selection-proportional feather radius in pixels for Edit Studio ops (5-10% ideal)."""
+    pct = max(0.0, float(feather_pct))
+    if pct <= 0.0:
+        return 0
+    bbox = compute_edit_ops_bbox(image_size, ops)
+    return compute_feather_px_from_bbox(bbox, pct, min_px=2, max_px=240)
+
+
+def build_edit_ops_crop_rect(
+    image_size: QtCore.QSize,
+    ops: List[PendingEditOp],
+    *,
+    pad_ratio: float = 0.35,
+    feather_px: int = 12,
+    max_area_ratio: float = 0.80,
+) -> Optional[QtCore.QRect]:
+    """Compute an in-bounds 1:1 square local crop around Edit Studio ops (offset-free for NanoBanana)."""
+    w, h = int(image_size.width()), int(image_size.height())
+    if w <= 0 or h <= 0 or not ops:
+        return None
+    bbox = compute_edit_ops_bbox(image_size, ops)
+    if bbox is None:
+        return None
+    # Expand bbox slightly to include protection mask margin + shadow bleed
+    pad_extra = max(8, int(feather_px))
+    eb = (
+        max(0, bbox[0] - pad_extra),
+        min(w - 1, bbox[1] + pad_extra),
+        max(0, bbox[2] - pad_extra),
+        min(h - 1, bbox[3] + pad_extra),
+    )
+    rect = crop_rect_from_bbox(
+        eb,
+        w,
+        h,
+        pad_ratio=pad_ratio,
+        min_size=min(512, min(w, h)),
+        feather_px=feather_px,
+    )
+    if rect is None or rect.isEmpty():
+        return None
+    if (rect.width() * rect.height()) > (w * h * float(max_area_ratio)):
+        return None
+    return rect
+
+
+def crop_edit_ops_to_rect(
+    ops: List[PendingEditOp],
+    crop_rect: QtCore.QRect,
+    full_size: Optional[QtCore.QSize] = None,
+) -> List[PendingEditOp]:
+    """Return a copy of ops with boxes and segment masks translated into crop_rect local coordinates."""
+    ox, oy = float(crop_rect.x()), float(crop_rect.y())
+    cropped_ops: List[PendingEditOp] = []
+    for op in ops:
+        new_sel = (
+            op.sel_box.translated(-ox, -oy)
+            if (op.sel_box is not None and not op.sel_box.isEmpty())
+            else None
+        )
+        new_tgt = (
+            op.target_box.translated(-ox, -oy)
+            if (op.target_box is not None and not op.target_box.isEmpty())
+            else None
+        )
+        new_mask = None
+        if op.mask_img is not None and not op.mask_img.isNull():
+            m = op.mask_img
+            if full_size is not None and full_size.isValid() and m.size() != full_size:
+                m = m.scaled(full_size, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            new_mask = m.copy(crop_rect)
+        cropped_ops.append(
+            dc_replace(op, sel_box=new_sel, target_box=new_tgt, mask_img=new_mask)
+        )
+    return cropped_ops
+
+
+def build_edit_ops_protection_mask(
+    image_size: QtCore.QSize,
+    ops: List[PendingEditOp],
+    *,
+    dilate_px: Optional[int] = None,
+    feather_pct: float = 6.0,
+) -> Optional[QtGui.QImage]:
+    """Build a Grayscale8 composite mask (white=edited, black=protected original) for Edit Studio ops."""
+    w, h = int(image_size.width()), int(image_size.height())
+    if w <= 0 or h <= 0 or not ops:
+        return None
+
+    if dilate_px is not None:
+        margin = max(0, int(dilate_px))
+    else:
+        margin = compute_edit_ops_feather_px(image_size, ops, feather_pct=feather_pct)
+    canvas = QtGui.QImage(w, h, QtGui.QImage.Format_RGB32)
+    canvas.fill(QtGui.QColor(0, 0, 0))
+    painter = QtGui.QPainter(canvas)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QtGui.QColor(255, 255, 255))
+    has_region = False
+
+    def _draw_box_expanded(rect: Optional[QtCore.QRectF], pad: float, rotate_deg: int = 0) -> None:
+        nonlocal has_region
+        if rect is None or rect.isEmpty():
+            return
+        has_region = True
+        radius = pad * 0.35 if pad > 0 else 0.0
+        if rotate_deg != 0:
+            painter.save()
+            painter.translate(rect.center())
+            painter.rotate(float(rotate_deg))
+            hw = rect.width() * 0.5 + pad
+            hh = rect.height() * 0.5 + pad
+            if radius > 0:
+                painter.drawRoundedRect(QtCore.QRectF(-hw, -hh, hw * 2.0, hh * 2.0), radius, radius)
+            else:
+                painter.drawRect(QtCore.QRectF(-hw, -hh, hw * 2.0, hh * 2.0))
+            painter.restore()
+        else:
+            exp = rect.adjusted(-pad, -pad, pad, pad).intersected(QtCore.QRectF(0.0, 0.0, float(w), float(h)))
+            if radius > 0:
+                painter.drawRoundedRect(exp, radius, radius)
+            else:
+                painter.drawRect(exp)
+
+    for op in ops:
+        if op.mask_img is not None and not op.mask_img.isNull():
+            m_src = (
+                op.mask_img
+                if op.mask_img.size() == image_size
+                else op.mask_img.scaled(image_size, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            ).convertToFormat(QtGui.QImage.Format_RGB32)
+            m_dil = _dilate_mask_qt(m_src, margin) if margin > 0 else m_src
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_Lighten)
+            painter.drawImage(0, 0, m_dil)
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
+            has_region = True
+        elif op.sel_box is not None and not op.sel_box.isEmpty():
+            _draw_box_expanded(op.sel_box, float(margin))
+
+        if op.kind == "move" and op.target_box is not None and not op.target_box.isEmpty():
+            # Allow extra margin around destination for cast shadows & ambient occlusion
+            _draw_box_expanded(op.target_box, float(margin) * 1.5, rotate_deg=int(op.rotate_deg or 0))
+
+    painter.end()
+    if not has_region:
+        return None
+    return canvas.convertToFormat(QtGui.QImage.Format_Grayscale8)
 
 
 def _describe_move_transforms(

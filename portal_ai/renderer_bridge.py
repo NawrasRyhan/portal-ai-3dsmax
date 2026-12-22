@@ -176,6 +176,102 @@ def compose_input_image(
     return QtGui.QImage(rgba_bytes, w, h, rgba_stride, QtGui.QImage.Format_RGBA8888).copy()
 
 
+def is_blank_or_black_image(image: Optional[QtGui.QImage], *, max_luma: int = 3) -> bool:
+    """Return True if image is null or solid pure-black (e.g. minimized 3ds Max viewport)."""
+    if image is None or image.isNull() or image.width() <= 0 or image.height() <= 0:
+        return True
+    sample = image
+    if sample.width() > 64 or sample.height() > 64:
+        sample = sample.scaled(64, 64, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.FastTransformation)
+    rgb = (
+        sample
+        if sample.format() == QtGui.QImage.Format_RGB888
+        else sample.convertToFormat(QtGui.QImage.Format_RGB888)
+    )
+    w, h = rgb.width(), rgb.height()
+    stride = rgb.bytesPerLine()
+    raw = bytes(qimage_readonly_view(rgb))
+    row_len = w * 3
+    peak = 0
+    for y in range(h):
+        off = y * stride
+        row = raw[off : off + row_len]
+        if row:
+            rmax = max(row)
+            if rmax > peak:
+                peak = rmax
+                if peak > max_luma:
+                    return False
+    return peak <= max_luma
+
+
+def pad_image_to_aspect_ratio(
+    image: QtGui.QImage,
+    target_ratio_str: str,
+    *,
+    tolerance: float = 0.006,
+) -> Tuple[QtGui.QImage, Optional[Tuple[int, int, int, int, int, int]]]:
+    """Center an image on the minimal solid-black canvas matching target_ratio_str (e.g. '16:9').
+
+    Returns (padded_image, pad_info) where pad_info is
+    (pad_x, pad_y, orig_w, orig_h, canvas_w, canvas_h), or (image, None) if already within tolerance.
+    """
+    if image.isNull():
+        return image, None
+    w, h = image.width(), image.height()
+    if w <= 0 or h <= 0:
+        return image, None
+
+    try:
+        parts = (target_ratio_str or "1:1").strip().split(":")
+        rw = float(parts[0])
+        rh = float(parts[1])
+        if rw <= 0 or rh <= 0:
+            return image, None
+        target_ratio = rw / rh
+    except Exception:
+        return image, None
+
+    src_ratio = w / float(h)
+    if abs(src_ratio - target_ratio) / target_ratio <= max(0.0, float(tolerance)):
+        return image, None
+
+    if src_ratio > target_ratio:
+        canvas_w = w
+        canvas_h = max(h, int(round(w / target_ratio)))
+    else:
+        canvas_h = h
+        canvas_w = max(w, int(round(h * target_ratio)))
+
+    if canvas_w == w and canvas_h == h:
+        return image, None
+
+    pad_x = (canvas_w - w) // 2
+    pad_y = (canvas_h - h) // 2
+
+    if image.format() == QtGui.QImage.Format_Grayscale8:
+        canvas = QtGui.QImage(canvas_w, canvas_h, QtGui.QImage.Format_Grayscale8)
+        canvas.fill(0)
+        p = QtGui.QPainter(canvas)
+        p.drawImage(pad_x, pad_y, image)
+        p.end()
+    elif image.hasAlphaChannel():
+        canvas = QtGui.QImage(canvas_w, canvas_h, QtGui.QImage.Format_RGBA8888)
+        canvas.fill(QtGui.QColor(0, 0, 0, 255))
+        p = QtGui.QPainter(canvas)
+        p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+        p.drawImage(pad_x, pad_y, image)
+        p.end()
+    else:
+        canvas = QtGui.QImage(canvas_w, canvas_h, QtGui.QImage.Format_RGB888)
+        canvas.fill(QtGui.QColor(0, 0, 0))
+        p = QtGui.QPainter(canvas)
+        p.drawImage(pad_x, pad_y, image)
+        p.end()
+
+    return canvas, (pad_x, pad_y, w, h, canvas_w, canvas_h)
+
+
 def pad_image_to_square(
     image: QtGui.QImage,
 ) -> Tuple[QtGui.QImage, Optional[Tuple[int, int, int, int, int]]]:
@@ -189,57 +285,50 @@ def pad_image_to_square(
     w, h = image.width(), image.height()
     if w <= 0 or h <= 0 or w == h:
         return image, None
-
-    side = max(w, h)
-    pad_x = (side - w) // 2
-    pad_y = (side - h) // 2
-
-    if image.format() == QtGui.QImage.Format_Grayscale8:
-        canvas = QtGui.QImage(side, side, QtGui.QImage.Format_Grayscale8)
-        canvas.fill(0)
-        p = QtGui.QPainter(canvas)
-        p.drawImage(pad_x, pad_y, image)
-        p.end()
-    elif image.hasAlphaChannel():
-        canvas = QtGui.QImage(side, side, QtGui.QImage.Format_RGBA8888)
-        canvas.fill(QtGui.QColor(0, 0, 0, 255))
-        p = QtGui.QPainter(canvas)
-        p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-        p.drawImage(pad_x, pad_y, image)
-        p.end()
-    else:
-        canvas = QtGui.QImage(side, side, QtGui.QImage.Format_RGB888)
-        canvas.fill(QtGui.QColor(0, 0, 0))
-        p = QtGui.QPainter(canvas)
-        p.drawImage(pad_x, pad_y, image)
-        p.end()
-
-    return canvas, (pad_x, pad_y, w, h, side)
+    padded, info6 = pad_image_to_aspect_ratio(image, "1:1", tolerance=0.0)
+    if info6 is None:
+        return image, None
+    pad_x, pad_y, orig_w, orig_h, canvas_w, _canvas_h = info6
+    return padded, (pad_x, pad_y, orig_w, orig_h, canvas_w)
 
 
-def uncrop_image_from_square(
+def uncrop_image_from_padding(
     result_img: QtGui.QImage,
-    pad_info: Optional[Tuple[int, int, int, int, int]],
+    pad_info: Optional[tuple],
 ) -> QtGui.QImage:
-    """Crop the central content region back out of a 1:1 padded AI result."""
+    """Crop the central content region back out of a padded AI result (1:1 or aspect-ratio padded)."""
     if result_img.isNull() or pad_info is None:
         return result_img
-    pad_x, pad_y, orig_w, orig_h, side = pad_info
-    if side <= 0 or orig_w <= 0 or orig_h <= 0:
+    if len(pad_info) == 5:
+        pad_x, pad_y, orig_w, orig_h, side = pad_info
+        canvas_w, canvas_h = side, side
+    elif len(pad_info) >= 6:
+        pad_x, pad_y, orig_w, orig_h, canvas_w, canvas_h = pad_info[:6]
+    else:
+        return result_img
+    if canvas_w <= 0 or canvas_h <= 0 or orig_w <= 0 or orig_h <= 0:
         return result_img
     rw, rh = result_img.width(), result_img.height()
     if rw <= 0 or rh <= 0:
         return result_img
 
-    rx = max(0, min(rw - 1, int(round((pad_x / float(side)) * rw))))
-    ry = max(0, min(rh - 1, int(round((pad_y / float(side)) * rh))))
-    rcw = max(1, int(round((orig_w / float(side)) * rw)))
-    rch = max(1, int(round((orig_h / float(side)) * rh)))
+    rx = max(0, min(rw - 1, int(round((pad_x / float(canvas_w)) * rw))))
+    ry = max(0, min(rh - 1, int(round((pad_y / float(canvas_h)) * rh))))
+    rcw = max(1, int(round((orig_w / float(canvas_w)) * rw)))
+    rch = max(1, int(round((orig_h / float(canvas_h)) * rh)))
     if rx + rcw > rw:
         rcw = rw - rx
     if ry + rch > rh:
         rch = rh - ry
     return result_img.copy(rx, ry, max(1, rcw), max(1, rch))
+
+
+def uncrop_image_from_square(
+    result_img: QtGui.QImage,
+    pad_info: Optional[tuple],
+) -> QtGui.QImage:
+    """Backward-compatible alias for uncrop_image_from_padding()."""
+    return uncrop_image_from_padding(result_img, pad_info)
 
 
 def _get_rt():
@@ -1081,6 +1170,7 @@ def _grab_clean_viewport_passes(
     except Exception:
         prev_transform_gizmo = None
     prev_safe_frames = bool(rt.displaySafeFrames)
+    enabled_safe_frames_temp = False
 
     saved = {
         "visual_style": vws.VisualStyleMode,
@@ -1158,6 +1248,12 @@ def _grab_clean_viewport_passes(
                     _safe_restore(lambda: setattr(rt.maxOps, "showWorldAxis", False))
                 if prev_transform_gizmo is not None:
                     _safe_restore(lambda: setattr(rt.preferences, "useTransformGizmos", False))
+                if crop_safe and not prev_safe_frames:
+                    try:
+                        rt.displaySafeFrames = True
+                        enabled_safe_frames_temp = True
+                    except Exception:
+                        enabled_safe_frames_temp = False
                 rt.viewport.setGridVisibility(active_vp, False)
                 vws.ShowSelectionBracketsEnabled = False
                 vws.ShadeSelectedFacesEnabled = False
@@ -1221,6 +1317,8 @@ def _grab_clean_viewport_passes(
                     _safe_restore(
                         lambda: setattr(rt.preferences, "useTransformGizmos", prev_transform_gizmo)
                     )
+                if enabled_safe_frames_temp:
+                    _safe_restore(lambda: setattr(rt, "displaySafeFrames", prev_safe_frames))
                 if visual_style_changed:
                     _safe_restore(lambda: setattr(vws, "VisualStyleMode", saved["visual_style"]))
                 for attr, key in (
@@ -1259,7 +1357,8 @@ def _grab_clean_viewport_passes(
 
     if crop_safe:
         rw, rh = _get_effective_render_aspect_size(rt)
-        border_px = _safe_frame_border_px(rt, color_img or objid_img) if prev_safe_frames else 0
+        safe_frames_were_on = prev_safe_frames or enabled_safe_frames_temp
+        border_px = _safe_frame_border_px(rt, color_img or objid_img) if safe_frames_were_on else 0
         if color_img is not None:
             color_img = _crop_to_safe_frame(color_img, rw, rh, border_px=border_px)
         if objid_img is not None:
@@ -1320,6 +1419,10 @@ def grab_viewport(
         )
         if img is None or img.isNull():
             raise RuntimeError("Failed to capture clean viewport image.")
+        if is_blank_or_black_image(img):
+            raise RuntimeError(
+                "Viewport capture is completely black — make sure 3ds Max is not minimized and a 3D viewport is visible."
+            )
         if img.hasAlphaChannel():
             img = img.convertToFormat(QtGui.QImage.Format_RGB888)
         if not img.save(raw_path, "PNG"):
@@ -1339,7 +1442,16 @@ def grab_viewport(
 
     crop_safe = channel_name == "Active Viewport (Safe Frame)"
     tmp_bmp_path = os.path.join(cache_dir, "_vp_active_tmp.bmp")
+    prev_safe_frames = bool(getattr(rt, "displaySafeFrames", False))
+    enabled_safe_frames_temp = False
     try:
+        if crop_safe and not prev_safe_frames:
+            try:
+                rt.displaySafeFrames = True
+                enabled_safe_frames_temp = True
+                rt.redrawViews()
+            except Exception:
+                enabled_safe_frames_temp = False
         bmp = rt.gw.getViewportDib(captureAlpha=False)
         if bmp is None:
             raise RuntimeError("gw.getViewportDib returned None.")
@@ -1347,6 +1459,12 @@ def grab_viewport(
             raise RuntimeError("Failed to save viewport capture.")
         img = QtGui.QImage(tmp_bmp_path)
     finally:
+        if enabled_safe_frames_temp:
+            try:
+                rt.displaySafeFrames = prev_safe_frames
+                rt.redrawViews()
+            except Exception:
+                pass
         if os.path.isfile(tmp_bmp_path):
             try:
                 os.remove(tmp_bmp_path)
@@ -1355,6 +1473,10 @@ def grab_viewport(
 
     if img.isNull() or img.width() <= 0 or img.height() <= 0:
         raise RuntimeError("Viewport capture image is empty.")
+    if is_blank_or_black_image(img):
+        raise RuntimeError(
+            "Viewport capture is completely black — make sure 3ds Max is not minimized and a 3D viewport is visible."
+        )
 
     # Force opaque RGB888 so Nitrous never produces alpha=0 checkerboard when Background is OFF
     if img.hasAlphaChannel():
@@ -1362,7 +1484,8 @@ def grab_viewport(
 
     if crop_safe:
         rw, rh = _get_effective_render_aspect_size(rt)
-        border_px = _safe_frame_border_px(rt, img) if bool(rt.displaySafeFrames) else 0
+        safe_frames_were_on = prev_safe_frames or enabled_safe_frames_temp
+        border_px = _safe_frame_border_px(rt, img) if safe_frames_were_on else 0
         cropped = _crop_to_safe_frame(img, rw, rh, border_px=border_px)
         if not cropped.isNull() and cropped.size() != img.size():
             img = cropped
@@ -1505,6 +1628,64 @@ def set_active_viewport_camera(camera_name: str) -> bool:
         if cam_node is None:
             return False
         rt.viewport.setCamera(cam_node)
+        try:
+            rt.completeRedraw()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def capture_viewport_state() -> Dict[str, Any]:
+    """Snapshot the active 3ds Max viewport camera or view transform so it can be restored."""
+    state: Dict[str, Any] = {"camera_name": "", "vp_type": None, "vp_tm": None, "vp_fov": None}
+    if not is_in_3dsmax():
+        return state
+    try:
+        rt = _get_rt()
+        cam_name = get_active_viewport_camera()
+        if cam_name:
+            state["camera_name"] = cam_name
+            return state
+        try:
+            state["vp_type"] = rt.viewport.getType()
+        except Exception:
+            pass
+        try:
+            state["vp_tm"] = rt.viewport.getTM()
+        except Exception:
+            pass
+        try:
+            state["vp_fov"] = float(rt.viewport.getFOV())
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return state
+
+
+def restore_viewport_state(state: Optional[Dict[str, Any]]) -> bool:
+    """Restore a previously captured viewport camera or view transform."""
+    if not state or not is_in_3dsmax():
+        return False
+    cam_name = str(state.get("camera_name", "") or "").strip()
+    if cam_name:
+        return set_active_viewport_camera(cam_name)
+    try:
+        rt = _get_rt()
+        vp_type = state.get("vp_type")
+        if vp_type is not None:
+            rt.viewport.setType(vp_type)
+        vp_tm = state.get("vp_tm")
+        if vp_tm is not None:
+            rt.viewport.setTM(vp_tm)
+        vp_fov = state.get("vp_fov")
+        if vp_fov is not None:
+            try:
+                rt.viewport.setFOV(float(vp_fov))
+            except Exception:
+                pass
         try:
             rt.completeRedraw()
         except Exception:

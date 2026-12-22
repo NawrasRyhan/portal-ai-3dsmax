@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import socket
 import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -223,34 +226,60 @@ def _http_post_json(
     api_key: str,
     payload: Dict[str, Any],
     timeout: float = _REQ_TIMEOUT_SEC,
+    conn_holder: Optional[List[Optional[http.client.HTTPSConnection]]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or "www.runninghub.ai"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    conn: http.client.HTTPConnection = (
+        http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection(host, port, timeout=timeout)
     )
+    if conn_holder is not None:
+        conn_holder[0] = conn  # type: ignore[assignment]
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
-            raw = resp.read(2 * 1024 * 1024)
-            return json.loads(raw.decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        err_body = ""
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunningHubError("Cancelled")
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read(2 * 1024 * 1024)
+        status = int(resp.status)
+        if status < 200 or status >= 300:
+            err_body = raw[:4096].decode("utf-8", errors="replace")
+            raise RunningHubError(f"HTTP {status}: {err_body or resp.reason}")
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except RunningHubError:
+        raise
+    except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunningHubError("Cancelled") from exc
+        raise RunningHubError(f"Network error contacting RunningHub: {exc}") from exc
+    finally:
+        if conn_holder is not None:
+            conn_holder[0] = None
         try:
-            err_body = exc.read(4096).decode("utf-8", errors="replace")
+            conn.close()
         except Exception:
             pass
-        raise RunningHubError(f"HTTP {exc.code}: {err_body or exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RunningHubError(f"Network error contacting RunningHub: {exc.reason}") from exc
 
 
-def _http_download_bytes(url: str, timeout: float = 90.0) -> Tuple[bytes, str]:
+def _http_download_bytes(
+    url: str,
+    timeout: float = 90.0,
+    conn_holder: Optional[List[Optional[http.client.HTTPSConnection]]] = None,
+) -> Tuple[bytes, str]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RunningHubError("Invalid RunningHub result URL.")
     req = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
@@ -307,6 +336,7 @@ def generate_via_runninghub(
     background_mode: Optional[str] = None,
     force_png_output: bool = False,
     cancel_event: Optional[threading.Event] = None,
+    conn_holder: Optional[List[Optional[http.client.HTTPSConnection]]] = None,
 ) -> Tuple[bytes, str, Dict[str, Any]]:
     """Submit a RunningHub V2 image task, poll until completion, and download result image(s)."""
     clean_key = (api_key or "").strip()
@@ -336,7 +366,9 @@ def generate_via_runninghub(
     )
 
     submit_url = f"{RUNNINGHUB_BASE_URL}{endpoint_path}"
-    submit_resp = _http_post_json(submit_url, clean_key, payload)
+    submit_resp = _http_post_json(
+        submit_url, clean_key, payload, conn_holder=conn_holder, cancel_event=cancel_event
+    )
     _raise_for_api_error(submit_resp, "submit")
 
     task_id = str(
@@ -359,7 +391,13 @@ def generate_via_runninghub(
         if _sleep_cancelable(_POLL_INTERVAL_SEC, cancel_event):
             raise RunningHubError("Cancelled")
 
-        query_resp = _http_post_json(RUNNINGHUB_QUERY_URL, clean_key, {"taskId": task_id})
+        query_resp = _http_post_json(
+            RUNNINGHUB_QUERY_URL,
+            clean_key,
+            {"taskId": task_id},
+            conn_holder=conn_holder,
+            cancel_event=cancel_event,
+        )
         _raise_for_api_error(query_resp, "query")
         last_resp = query_resp
 
@@ -381,13 +419,15 @@ def generate_via_runninghub(
     if not urls:
         raise RunningHubError(f"RunningHub task {task_id} succeeded but returned no image URLs.")
 
+    # Task already succeeded and was billed on RunningHub — finish downloading even if cancelled late
+    cancelled_late = bool(cancel_event is not None and cancel_event.is_set())
     all_images: List[Tuple[bytes, str]] = []
     for url, url_ext in urls:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RunningHubError("Cancelled")
-        img_bytes, dl_ext = _http_download_bytes(url)
+        img_bytes, dl_ext = _http_download_bytes(url, conn_holder=conn_holder)
         ext = url_ext if url_ext in (".png", ".jpg", ".webp") else dl_ext
         all_images.append((img_bytes, ext))
+    if cancel_event is not None and cancel_event.is_set():
+        cancelled_late = True
 
     first_bytes, first_ext = all_images[0]
     meta: Dict[str, Any] = {
@@ -400,5 +440,6 @@ def generate_via_runninghub(
         "image_count": len(all_images),
         "all_images": all_images,
         "usage": last_resp.get("usage") or {},
+        "cancelled_late": cancelled_late,
     }
     return first_bytes, first_ext, meta

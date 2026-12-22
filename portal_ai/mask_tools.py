@@ -127,6 +127,43 @@ def compute_mask_bbox(mask_img: Optional[QtGui.QImage]) -> Optional[Tuple[int, i
     return min_x, max_x, min_y, max_y
 
 
+def compute_feather_px_from_bbox(
+    bbox: Optional[Tuple[int, int, int, int]],
+    feather_pct: float,
+    *,
+    min_px: int = 1,
+    max_px: int = 160,
+) -> int:
+    """Resolve a selection-proportional blur radius from a percentage (5-10% total visual feather)."""
+    pct = max(0.0, float(feather_pct))
+    if pct <= 0.0:
+        return 0
+    if bbox is None:
+        return max(min_px, int(round(pct * 0.75)))
+    min_x, max_x, min_y, max_y = bbox
+    bw = max(1, max_x - min_x + 1)
+    bh = max(1, max_y - min_y + 1)
+    ref_span = min(bw, bh)
+    # BoxBlur(r) transitions across 2*r+1 px; 0.25 maps 5-10% to a crisp, bleed-free radius across 1K-12K
+    px = int(round(ref_span * (pct / 100.0) * 0.25))
+    return max(min_px, min(max_px, px))
+
+
+def compute_feather_px_from_mask(
+    mask_img: Optional[QtGui.QImage],
+    feather_pct: float,
+    *,
+    min_px: int = 2,
+    max_px: int = 240,
+) -> int:
+    """Resolve a selection-proportional feather radius in pixels from a Grayscale8 mask."""
+    pct = max(0.0, float(feather_pct))
+    if pct <= 0.0 or mask_img is None or mask_img.isNull():
+        return 0
+    bbox = compute_mask_bbox(mask_img)
+    return compute_feather_px_from_bbox(bbox, pct, min_px=min_px, max_px=max_px)
+
+
 def crop_rect_from_bbox(
     bbox: Optional[Tuple[int, int, int, int]],
     w: int,
@@ -146,7 +183,11 @@ def crop_rect_from_bbox(
     if bw > max_square or bh > max_square:
         return None
 
-    pad = max(64, int(round(max(bw, bh) * pad_ratio)), max(0, int(feather_px)) * 3)
+    pr = max(0.0, float(pad_ratio))
+    if pr <= 0.0:
+        pad = max(0, int(feather_px)) * 2
+    else:
+        pad = max(64, int(round(max(bw, bh) * pr)), max(0, int(feather_px)) * 3)
     desired_side = max(bw + pad * 2, bh + pad * 2, min(int(min_size), max_square))
     side = min(desired_side, max_square)
 
@@ -214,13 +255,9 @@ def composite_masked_result(
             crop_base_size=crop_base_size or original_img.size(),
         )
 
-    target_size = result_img.size()
-    orig_scaled = (
-        original_img
-        if original_img.size() == target_size
-        else original_img.scaled(target_size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    )
-    return blend_layer_onto(orig_scaled, result_img, mask_img, feather_px, 1.0)
+    # Always preserve original_img's full resolution (4K/5K/8K/12K) on masked edits;
+    # never downgrade the untouched base canvas down to a 1K AI patch.
+    return blend_layer_onto(original_img, result_img, mask_img, feather_px, 1.0)
 
 
 def extract_color_mask(

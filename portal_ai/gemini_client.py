@@ -97,7 +97,7 @@ def estimate_cost_usd(model: str, resolution: str, count: int = 1) -> float:
         return 0.0
     if model == "gemini-3.1-flash-lite-image":
         effective_res = "1K"
-    elif resolution == "8K" and model != "gemini-nano-banana-3":
+    elif resolution == "8K" and model not in ("gemini-nano-banana-3", "rh:nano-banana-3"):
         effective_res = "4K"
     else:
         effective_res = resolution
@@ -203,8 +203,6 @@ def _post_interaction_json(
         except Exception:
             pass
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise GenerationCancelledError("Cancelled after response received.")
     return status_code, raw_body
 
 
@@ -266,6 +264,45 @@ def select_aspect_ratio(width: int, height: int, model: str) -> str:
     return best_ratio
 
 
+def augment_prompt_for_inputs(
+    prompt: str,
+    *,
+    raw_prompt: bool = False,
+    has_mask: bool = False,
+    has_markup: bool = False,
+    reference_count: int = 0,
+    square_padded: bool = False,
+    padded_ratio: str = "",
+) -> str:
+    """Attach consistent mask, style-reference, and alignment-padding instructions across providers."""
+    prompt_text = prompt
+    if not raw_prompt:
+        if has_mask and not has_markup:
+            prompt_text = (
+                f"{prompt_text}\n\n"
+                "IMPORTANT: The second image is a black-and-white inpainting mask. "
+                "Only modify areas inside the white region of the mask; keep black regions, "
+                "surrounding lighting, perspective, and edges completely unchanged for seamless compositing."
+            )
+        if reference_count > 0:
+            prompt_text = (
+                f"{prompt_text}\n\n"
+                f"Use the {reference_count} provided reference image(s) ONLY for mood, lighting, "
+                "and material style while strictly preserving the camera angle, framing, and geometry of the first image."
+            )
+    if square_padded:
+        ratio_lbl = (padded_ratio or "1:1").strip()
+        frame_desc = "1:1 square frame" if ratio_lbl == "1:1" else f"{ratio_lbl} frame"
+        prompt_text = (
+            f"{prompt_text}\n\n"
+            f"IMPORTANT: The input image is centered inside a {frame_desc} with solid pure black "
+            "bars padding the edges. Keep those solid pure black bars completely black, straight, and "
+            "unchanged at their exact borders; only edit inside the central image area with zero zoom, "
+            "crop, or spatial offset."
+        )
+    return prompt_text
+
+
 def build_interaction_payload(
     *,
     image_png_bytes: bytes,
@@ -281,6 +318,7 @@ def build_interaction_payload(
     previous_interaction_id: Optional[str] = None,
     raw_prompt: bool = False,
     square_padded: bool = False,
+    padded_ratio: str = "",
     markup_png_bytes: Optional[bytes] = None,
     thinking_level: Optional[str] = None,
     background_mode: Optional[str] = None,
@@ -317,29 +355,15 @@ def build_interaction_payload(
 
     input_parts: List[Dict[str, Any]] = []
 
-    prompt_text = prompt
-    if not raw_prompt:
-        if mask_png_bytes is not None and markup_png_bytes is None:
-            prompt_text = (
-                f"{prompt_text}\n\n"
-                "IMPORTANT: The second image is a black-and-white inpainting mask. "
-                "Only modify areas inside the white region of the mask; keep black regions, "
-                "surrounding lighting, perspective, and edges completely unchanged for seamless compositing."
-            )
-        if reference_images:
-            prompt_text = (
-                f"{prompt_text}\n\n"
-                f"Use the {len(reference_images)} provided reference image(s) ONLY for mood, lighting, "
-                "and material style while strictly preserving the camera angle, framing, and geometry of the first image."
-            )
-    if square_padded:
-        prompt_text = (
-            f"{prompt_text}\n\n"
-            "IMPORTANT: The input image is centered inside a 1:1 square frame with solid pure black "
-            "bars padding the sides. Keep those solid pure black bars completely black, straight, and "
-            "unchanged at their exact borders; only edit inside the central image area with zero zoom, "
-            "crop, or spatial offset."
-        )
+    prompt_text = augment_prompt_for_inputs(
+        prompt,
+        raw_prompt=raw_prompt,
+        has_mask=(mask_png_bytes is not None),
+        has_markup=(markup_png_bytes is not None),
+        reference_count=len(reference_images) if reference_images else 0,
+        square_padded=square_padded,
+        padded_ratio=padded_ratio or aspect_ratio,
+    )
 
     if markup_png_bytes is not None:
         input_parts.append(
@@ -489,6 +513,7 @@ def generate_image_sync(
     upscale_mode: bool = False,
     raw_prompt: bool = False,
     square_padded: bool = False,
+    padded_ratio: str = "",
     markup_png_bytes: Optional[bytes] = None,
     thinking_level: Optional[str] = None,
     background_mode: Optional[str] = None,
@@ -531,6 +556,7 @@ def generate_image_sync(
         previous_interaction_id=previous_interaction_id,
         raw_prompt=raw_prompt,
         square_padded=square_padded,
+        padded_ratio=padded_ratio or aspect_ratio,
         markup_png_bytes=markup_png_bytes,
         thinking_level=thinking_level,
         background_mode=background_mode,
@@ -568,6 +594,7 @@ def generate_image_sync(
             upscale_mode=upscale_mode,
             raw_prompt=raw_prompt,
             square_padded=square_padded,
+            padded_ratio=padded_ratio,
             markup_png_bytes=markup_png_bytes,
             thinking_level=thinking_level,
             background_mode=background_mode,
@@ -602,6 +629,7 @@ def generate_image_sync(
         "resolution": effective_res,
         "usage": resp_json.get("usage", {}),
         "image_count": len(all_imgs),
+        "cancelled_late": bool(cancel_event is not None and cancel_event.is_set()),
     }
     if multi_output:
         meta["all_images"] = all_imgs
@@ -635,6 +663,7 @@ class GeminiWorker(QtCore.QObject):
         upscale_mode: bool = False,
         raw_prompt: bool = False,
         square_padded: bool = False,
+        padded_ratio: str = "",
         markup_png_bytes: Optional[bytes] = None,
         thinking_level: Optional[str] = None,
         background_mode: Optional[str] = None,
@@ -669,6 +698,7 @@ class GeminiWorker(QtCore.QObject):
             "upscale_mode": upscale_mode,
             "raw_prompt": raw_prompt,
             "square_padded": square_padded,
+            "padded_ratio": padded_ratio,
             "markup_png_bytes": markup_png_bytes,
             "thinking_level": thinking_level,
             "background_mode": background_mode,
@@ -717,17 +747,27 @@ class GeminiWorker(QtCore.QObject):
                 from .runninghub_client import RunningHubError, generate_via_runninghub
 
                 kw = self._kwargs
-                prompt_text = build_final_prompt(
-                    kw.get("user_prompt", ""),
-                    bool(kw.get("photorealism", True)),
-                    raw_prompt=bool(kw.get("raw_prompt", False)),
-                )
                 ratio = select_aspect_ratio(
                     int(kw.get("width", 1024) or 1024),
                     int(kw.get("height", 1024) or 1024),
                     model="gemini-nano-banana-3"
                     if kw.get("model") == "rh:nano-banana-3"
                     else "gemini-nano-banana-2.1",
+                )
+                base_prompt = build_final_prompt(
+                    kw.get("user_prompt", ""),
+                    bool(kw.get("photorealism", True)),
+                    upscale_mode=bool(kw.get("upscale_mode", False)),
+                    raw_prompt=bool(kw.get("raw_prompt", False)),
+                )
+                prompt_text = augment_prompt_for_inputs(
+                    base_prompt,
+                    raw_prompt=bool(kw.get("raw_prompt", False)),
+                    has_mask=(kw.get("mask_png_bytes") is not None),
+                    has_markup=(kw.get("markup_png_bytes") is not None),
+                    reference_count=len(kw.get("reference_images") or []),
+                    square_padded=bool(kw.get("square_padded", False)),
+                    padded_ratio=str(kw.get("padded_ratio") or ratio),
                 )
                 try:
                     img_bytes, ext, meta = generate_via_runninghub(
@@ -749,13 +789,19 @@ class GeminiWorker(QtCore.QObject):
                         background_mode=kw.get("background_mode"),
                         force_png_output=bool(kw.get("force_png_output", False)),
                         cancel_event=kw.get("cancel_event"),
+                        conn_holder=self._conn_holder,
                     )
                 except RunningHubError as rh_exc:
                     if str(rh_exc).strip().lower() == "cancelled":
                         raise GenerationCancelledError("Cancelled") from rh_exc
                     raise
             elif str(self._kwargs.get("model", "")).startswith("gflow:"):
-                from .gflow_client import GFlowError, generate_via_gflow, upscale_via_gflow
+                from .gflow_client import (
+                    GFlowError,
+                    generate_via_gflow,
+                    select_gflow_aspect_ratio,
+                    upscale_via_gflow,
+                )
 
                 kw = self._kwargs
                 try:
@@ -769,10 +815,27 @@ class GeminiWorker(QtCore.QObject):
                             proc_holder=self._proc_holder,
                         )
                     else:
-                        prompt_text = build_final_prompt(
+                        gf_ratio = str(
+                            kw.get("padded_ratio")
+                            or select_gflow_aspect_ratio(
+                                int(kw.get("width", 1024) or 1024),
+                                int(kw.get("height", 1024) or 1024),
+                            )
+                        )
+                        base_prompt = build_final_prompt(
                             kw.get("user_prompt", ""),
                             bool(kw.get("photorealism", True)),
+                            upscale_mode=bool(kw.get("upscale_mode", False)),
                             raw_prompt=bool(kw.get("raw_prompt", False)),
+                        )
+                        prompt_text = augment_prompt_for_inputs(
+                            base_prompt,
+                            raw_prompt=bool(kw.get("raw_prompt", False)),
+                            has_mask=False,
+                            has_markup=(kw.get("markup_png_bytes") is not None),
+                            reference_count=len(kw.get("reference_images") or []),
+                            square_padded=bool(kw.get("square_padded", False)),
+                            padded_ratio=gf_ratio,
                         )
                         img_bytes, ext, meta = generate_via_gflow(
                             model=str(kw.get("model", "")),

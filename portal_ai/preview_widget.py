@@ -7,7 +7,12 @@ import os
 import zlib
 
 from .dpi import dp
-from .mask_tools import _build_red_overlay, compute_mask_bbox, crop_rect_from_bbox
+from .mask_tools import (
+    _build_red_overlay,
+    compute_feather_px_from_bbox,
+    compute_mask_bbox,
+    crop_rect_from_bbox,
+)
 from .qt_compat import (
     Qt,
     QtCore,
@@ -113,6 +118,7 @@ class PreviewCanvas(QtWidgets.QWidget):
         self._cached_crop_rect: Optional[QtCore.QRect] = None
         self._locked_crop_rect: Optional[QtCore.QRect] = None
         self._crop_feather_px: int = 8
+        self._crop_feather_pct: Optional[float] = 5.0
         self._crop_pad_ratio: float = 0.35
         self._mask_undo_stack: list[Optional[Tuple[int, int, int, bytes]]] = []
         self._mask_redo_stack: list[Optional[Tuple[int, int, int, bytes]]] = []
@@ -605,12 +611,18 @@ class PreviewCanvas(QtWidgets.QWidget):
         self.update()
 
     def set_crop_feather_px(self, feather_px: int) -> None:
+        self._crop_feather_pct = None
         self._crop_feather_px = max(0, int(feather_px))
         self._refresh_crop_rect()
         self.update()
 
+    def set_crop_feather_pct(self, feather_pct: float) -> None:
+        self._crop_feather_pct = max(0.0, min(25.0, float(feather_pct)))
+        self._refresh_crop_rect()
+        self.update()
+
     def set_crop_pad_ratio(self, pad_ratio: float) -> None:
-        self._crop_pad_ratio = max(0.05, min(1.0, float(pad_ratio)))
+        self._crop_pad_ratio = max(0.0, min(1.0, float(pad_ratio)))
         self._refresh_crop_rect()
         self.update()
 
@@ -629,12 +641,17 @@ class PreviewCanvas(QtWidgets.QWidget):
         if self._mask_has_content and self._mask_img is not None and not self._mask_img.isNull():
             if self._cached_mask_bbox is None:
                 self._cached_mask_bbox = compute_mask_bbox(self._mask_img)
+            eff_feather = (
+                compute_feather_px_from_bbox(self._cached_mask_bbox, self._crop_feather_pct)
+                if self._crop_feather_pct is not None
+                else self._crop_feather_px
+            )
             self._cached_crop_rect = crop_rect_from_bbox(
                 self._cached_mask_bbox,
                 self._mask_img.width(),
                 self._mask_img.height(),
                 pad_ratio=self._crop_pad_ratio,
-                feather_px=self._crop_feather_px,
+                feather_px=eff_feather,
             )
         else:
             self._cached_mask_bbox = None

@@ -3999,6 +3999,544 @@ class TestNanoBanana3AndEditTools(unittest.TestCase):
         self.assertEqual(dlg.thickness_val_lbl.text(), "7 px")
         dlg.close()
 
+    def test_phase1_black_grab_auto_grab_abort_safe_frame_and_multi_instance_ini(self):
+        _ensure_qapp()
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import portal_ai.config as cfg_mod
+        from portal_ai import renderer_bridge as rb
+        from portal_ai.gemini_client import GeminiWorker, estimate_cost_usd
+        from portal_ai.main_window import PortalAIWindow
+        from portal_ai.qt_compat import QtGui
+
+        # 1. Black/blank image detection
+        black = _make_test_image(128, 128, QtGui.QColor(0, 0, 0))
+        lit = _make_test_image(128, 128, QtGui.QColor(64, 64, 64))
+        self.assertTrue(rb.is_blank_or_black_image(black))
+        self.assertFalse(rb.is_blank_or_black_image(lit))
+
+        # 2. grab_viewport rejects black grab AND temporarily toggles displaySafeFrames when OFF
+        safe_states_seen = []
+
+        class _FakeRT:
+            def __init__(self, fill_color):
+                self.displaySafeFrames = False
+                self.renderWidth = 1000
+                self.renderHeight = 1000
+                self.renderPixelAspect = 1.0
+                self._fill = fill_color
+                self.viewport = SimpleNamespace(activeViewport=1, getCamera=lambda: None)
+                self.gw = SimpleNamespace(
+                    getWinSizeX=lambda: 200,
+                    getViewportDib=self._grab,
+                )
+
+            def _grab(self, captureAlpha=False):
+                safe_states_seen.append(bool(self.displaySafeFrames))
+                return self._fill
+
+            def redrawViews(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def _fake_save(fill_color, out_path):
+                img = _make_test_image(200, 100, fill_color)
+                return img.save(out_path, "BMP")
+
+            rt_black = _FakeRT(QtGui.QColor(0, 0, 0))
+            with patch.object(rb, "_get_rt", return_value=rt_black), patch.object(
+                rb, "_save_max_bitmap", side_effect=_fake_save
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    rb.grab_viewport(tmp, "Active Viewport (Safe Frame)")
+                self.assertIn("completely black", str(ctx.exception))
+                self.assertFalse(rt_black.displaySafeFrames)
+
+            safe_states_seen.clear()
+            rt_lit = _FakeRT(QtGui.QColor(90, 110, 130))
+            with patch.object(rb, "_get_rt", return_value=rt_lit), patch.object(
+                rb, "_save_max_bitmap", side_effect=_fake_save
+            ):
+                res = rb.grab_viewport(tmp, "Active Viewport (Safe Frame)")
+                self.assertEqual(safe_states_seen, [True])
+                self.assertFalse(rt_lit.displaySafeFrames)
+                self.assertAlmostEqual(res.width / float(res.height), 1.0, delta=0.05)
+
+            # 3. Auto-Grab failure aborts _on_generate_ai instead of sending stale image
+            with patch.object(cfg_mod, "get_default_ini_path", return_value=os.path.join(tmp, "p.ini")):
+                win = PortalAIWindow()
+                win.config.gemini_api_key = "AIzaTestKey1234567890"
+                win.api_key_edit.setText(win.config.gemini_api_key)
+                win.config.auto_grab_on_generate = True
+                win.config.auto_grab_viewport_only = False
+                in_p = os.path.join(tmp, "old.png")
+                lit.save(in_p, "PNG")
+                self.assertTrue(win.load_input_from_file(in_p))
+                dispatched = []
+                with patch("portal_ai.main_window.is_in_3dsmax", return_value=True), patch.object(
+                    win, "_on_grab", return_value=False
+                ), patch.object(win, "_enqueue_jobs", side_effect=lambda j: dispatched.extend(j)):
+                    win._on_generate_ai()
+                self.assertEqual(dispatched, [])
+                win.close()
+
+            # 4. Two concurrent 3ds Max instances preserve each other's saved presets & spend
+            ini_p = os.path.join(tmp, "shared.ini")
+            c1 = cfg_mod.PortalAIConfig(ini_p)
+            c1.save(force=True)
+            c2 = cfg_mod.PortalAIConfig(ini_p)
+            time.sleep(0.02)
+            c1.new_prompt("Instance A Preset", "Warm sunlit travertine", save=True)
+            c1.total_spend_usd = round(c1.total_spend_usd + 0.25, 4)
+            c1.save()
+            # Instance B edits its own preset and saves — must NOT wipe Instance A's preset or spend!
+            c2.new_prompt("Instance B Preset", "Nordic overcast timber", save=True)
+            c2.total_spend_usd = round(c2.total_spend_usd + 0.10, 4)
+            c2.save()
+            c3 = cfg_mod.PortalAIConfig(ini_p)
+            self.assertIn("Instance A Preset", c3.saved_prompts)
+            self.assertIn("Instance B Preset", c3.saved_prompts)
+            self.assertAlmostEqual(c3.total_spend_usd, 0.35, places=3)
+
+        # 5. RunningHub 8K pricing & shared padding/reference prompt instructions
+        self.assertAlmostEqual(estimate_cost_usd("rh:nano-banana-3", "8K", 1), 0.3402, places=4)
+        rh_cap = {}
+        worker = GeminiWorker(
+            api_key="rh-key",
+            image_png_bytes=b"\x89PNG\r\n\x1a\nin",
+            user_prompt="Minimalist lobby",
+            photorealism=True,
+            model="rh:nano-banana-3",
+            resolution="2K",
+            width=1600,
+            height=900,
+            square_padded=True,
+            padded_ratio="16:9",
+            reference_images=[(b"ref", "image/png")],
+        )
+        with patch(
+            "portal_ai.runninghub_client.generate_via_runninghub",
+            side_effect=lambda **kw: (rh_cap.update(kw) or (b"img", ".png", {"model": "rh:nano-banana-3"})),
+        ):
+            worker.run()
+        self.assertIn("16:9 frame", rh_cap.get("prompt_text", ""))
+        self.assertIn("solid pure black", rh_cap.get("prompt_text", ""))
+        self.assertIn("reference image(s) ONLY for mood", rh_cap.get("prompt_text", ""))
+
+    def test_phase1_late_cancel_preserves_paid_result_and_camera_look_lock_fixes(self):
+        _ensure_qapp()
+        import threading
+        from unittest.mock import patch
+        import portal_ai.config as cfg_mod
+        from portal_ai.main_window import PortalAIWindow
+        from portal_ai.qt_compat import QtCore, QtGui, qimage_from_bytes
+        from portal_ai.renderer_bridge import pad_image_to_aspect_ratio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cfg_mod, "get_default_ini_path", return_value=os.path.join(tmp, "p.ini")):
+                win = PortalAIWindow()
+                win.config.output_folder = tmp
+                # 16:10 image padded to 16:9 -> uncropped Look-Lock ref must have NO black bars
+                src = _make_test_image(160, 100, QtGui.QColor(180, 140, 100))
+                padded, pad_info = pad_image_to_aspect_ratio(src, "16:9")
+                self.assertIsNotNone(pad_info)
+                buf = QtCore.QBuffer()
+                buf.open(QtCore.QIODevice.WriteOnly)
+                padded.save(buf, "PNG")
+                padded_bytes = bytes(buf.data())
+
+                # Simulate Cam1 #1 succeeding right after late cancel was clicked
+                win._cancel_event = threading.Event()
+                win._cancel_event.set()
+                win._active_job = {
+                    "job_id": "Q1",
+                    "batch_id": "B1",
+                    "camera_name": "Cam1",
+                    "camera_look_lock": True,
+                    "input_img": src,
+                    "square_pad_info": pad_info,
+                    "padded_ratio": "16:9",
+                    "user_prompt": "Warm interior",
+                    "photorealism": True,
+                    "model": "gemini-nano-banana-3",
+                    "resolution": "1K",
+                    "source": "Viewport",
+                    "channel": "Clean Flat + Contours",
+                    "background": False,
+                    "input_width": 160,
+                    "input_height": 100,
+                }
+                win._on_generation_succeeded(
+                    padded_bytes, ".png", {"model": "gemini-nano-banana-3", "resolution": "1K"}
+                )
+                # Late-cancelled paid result was SAVED (not discarded!)
+                self.assertEqual(win._completed_jobs, 1)
+                self.assertIn("saved already-completed image", win.statusBar().currentMessage())
+                self.assertTrue(os.path.isfile(win._current_result_path))
+
+                # Look-Lock reference stored for B1 is UNCROPED (matches 160x100, NOT padded 178x100!)
+                self.assertIn("B1", win._camera_batch_locked_refs)
+                ref_img = qimage_from_bytes(win._camera_batch_locked_refs["B1"][0])
+                self.assertEqual((ref_img.width(), ref_img.height()), (160, 100))
+                self.assertEqual(win._camera_batch_locked_origin.get("B1"), "Cam1")
+
+                # Cam1 #2 (same camera variation) must NOT receive Cam1 #1 as Look-Lock ref;
+                # Cam2 #1 (different camera) MUST receive Cam1 #1 as Look-Lock ref!
+                started_refs = []
+
+                class _DummyThread:
+                    def __init__(self):
+                        self.started = SimpleNamespace(connect=lambda fn: None)
+                        self.finished = SimpleNamespace(connect=lambda fn: None)
+
+                    def start(self):
+                        pass
+
+                    def quit(self):
+                        pass
+
+                    def isRunning(self):
+                        return False
+
+                    def deleteLater(self):
+                        pass
+
+                from types import SimpleNamespace
+
+                def _fake_worker(**kw):
+                    started_refs.append((kw.get("reference_images"), kw.get("user_prompt")))
+                    return SimpleNamespace(
+                        moveToThread=lambda t: None,
+                        run=lambda: None,
+                        succeeded=SimpleNamespace(connect=lambda fn: None),
+                        failed=SimpleNamespace(connect=lambda fn: None),
+                        cancelled=SimpleNamespace(connect=lambda fn: None),
+                        deleteLater=lambda: None,
+                    )
+
+                base_job = {
+                    "batch_id": "B1",
+                    "camera_look_lock": True,
+                    "input_img": src,
+                    "input_bytes": padded_bytes,
+                    "input_mime": "image/png",
+                    "geo_ref_bytes": None,
+                    "mask_bytes": None,
+                    "previous_interaction_id": None,
+                    "upscale_mode": False,
+                    "reference_payloads": [],
+                    "user_prompt": "Warm interior",
+                    "photorealism": True,
+                    "model": "gemini-nano-banana-3",
+                    "resolution": "1K",
+                    "input_width": 160,
+                    "input_height": 100,
+                }
+                win._cancel_all_requested = False
+                win._queue_paused = False
+                with patch("portal_ai.main_window.QtCore.QThread", side_effect=_DummyThread), patch(
+                    "portal_ai.main_window.GeminiWorker", side_effect=_fake_worker
+                ):
+                    win._job_queue = [dict(base_job, camera_name="Cam1", label="Cam1 #2")]
+                    win._start_next_job()
+                    win._job_queue = [dict(base_job, camera_name="Cam2", label="Cam2 #1")]
+                    win._start_next_job()
+
+                self.assertIsNone(started_refs[0][0])  # Cam1 #2 got NO Look-Lock from Cam1 #1
+                self.assertEqual(len(started_refs[1][0]), 1)  # Cam2 #1 GOT Look-Lock from Cam1 #1
+                self.assertIn("CRITICAL CAMERA & STYLE LOCK", started_refs[1][1])
+                win._worker_thread = None
+                win._worker = None
+                win.close()
+
+    def test_phase2_smart_lock_alignment_upfront_camera_batch_and_edit_protect_outside(self):
+        _ensure_qapp()
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import portal_ai.config as cfg_mod
+        from portal_ai.edit_tools import PendingEditOp, build_edit_ops_protection_mask
+        from portal_ai.main_window import PortalAIWindow
+        from portal_ai.qt_compat import QtCore, QtGui
+        from portal_ai.renderer_bridge import (
+            GrabResult,
+            pad_image_to_aspect_ratio,
+            uncrop_image_from_padding,
+        )
+
+        # 1. Smarter Lock Alignment: 16:9 needs ZERO padding; 16:10 pads minimally to 16:9 (not 1:1!)
+        img_16_9 = _make_test_image(1920, 1080, QtGui.QColor(120, 130, 140))
+        same_img, none_info = pad_image_to_aspect_ratio(img_16_9, "16:9")
+        self.assertIsNone(none_info)
+        self.assertEqual((same_img.width(), same_img.height()), (1920, 1080))
+
+        img_16_10 = _make_test_image(1600, 1000, QtGui.QColor(120, 130, 140))
+        pad_img, info6 = pad_image_to_aspect_ratio(img_16_10, "16:9")
+        self.assertIsNotNone(info6)
+        self.assertEqual(pad_img.height(), 1000)
+        self.assertLess(pad_img.width(), 1800)  # ~1778x1000 instead of 1600x1600
+        restored = uncrop_image_from_padding(pad_img, info6)
+        self.assertEqual((restored.width(), restored.height()), (1600, 1000))
+
+        # 2. Edit Studio Protect Outside mask + non-destructive Edit Layer compositing
+        base_photo = _make_test_image(200, 200, QtGui.QColor(40, 80, 120))
+        ai_whole_shift = _make_test_image(200, 200, QtGui.QColor(220, 40, 40))
+        op = PendingEditOp(op_id=1, kind="recolor", sel_box=QtCore.QRectF(80, 80, 40, 40), color_hex="#DC2828")
+        pmask = build_edit_ops_protection_mask(base_photo.size(), [op], dilate_px=10)
+        self.assertIsNotNone(pmask)
+        # Center of box is white (editable), far corner is black (protected!)
+        self.assertGreater(pmask.pixelColor(100, 100).red(), 200)
+        self.assertEqual(pmask.pixelColor(5, 5).red(), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cfg_mod, "get_default_ini_path", return_value=os.path.join(tmp, "p.ini")):
+                win = PortalAIWindow()
+                win.config.output_folder = tmp
+                win.config.gemini_api_key = "AIzaTestKey1234567890"
+                win.api_key_edit.setText(win.config.gemini_api_key)
+                self.assertTrue(win.edit_protect_outside_chk.isChecked())
+
+                buf = QtCore.QBuffer()
+                buf.open(QtCore.QIODevice.WriteOnly)
+                ai_whole_shift.save(buf, "PNG")
+                ai_bytes = bytes(buf.data())
+
+                win._composed_input_img = _make_test_image(200, 200, QtGui.QColor(200, 200, 200))
+                win._active_job = {
+                    "job_id": "Q1",
+                    "edit_kind": "recolor",
+                    "input_img": win._composed_input_img,
+                    "edit_base_img": base_photo,
+                    "edit_composite_mask": pmask,
+                    "feather_px": 8,
+                    "user_prompt": "Recolor box red",
+                    "model": "gemini-nano-banana-3",
+                    "resolution": "1K",
+                    "label": "NB3 Recolor",
+                    "source": "Viewport",
+                    "channel": "Clean Flat + Contours",
+                    "background": False,
+                    "input_width": 200,
+                    "input_height": 200,
+                }
+                win._on_generation_succeeded(
+                    ai_bytes, ".png", {"model": "gemini-nano-banana-3", "resolution": "1K"}
+                )
+                # Far corner stays 100% original base_photo; box center adopts AI red!
+                self.assertEqual(win._result_img.pixelColor(5, 5).getRgb()[:3], (40, 80, 120))
+                self.assertGreater(win._result_img.pixelColor(100, 100).red(), 190)
+                self.assertEqual(len(win._layers), 1)
+                self.assertIs(win._layer_base_img, base_photo)
+
+                # 3. Upfront Camera Batch pre-capture grabs each unique camera ONCE and restores viewport
+                switched = []
+                grabbed = []
+                restored_states = []
+                cam_img = _make_test_image(160, 90, QtGui.QColor(95, 105, 115))
+
+                def _fake_grab_vp(cache_dir, ch_name, contour_settings=None):
+                    grabbed.append(switched[-1])
+                    return GrabResult(
+                        raw_path="",
+                        alpha_path=None,
+                        width=160,
+                        height=90,
+                        source="Viewport",
+                        channel=ch_name,
+                        raw_image=cam_img,
+                    )
+
+                class _FakeCamDlg:
+                    def __init__(self, *a, **kw):
+                        pass
+
+                    def result_payload(self):
+                        return {
+                            "cameras": ["CamA", "CamB"],
+                            "look_lock_mode": "auto_first",
+                            "extra_ref_paths": [],
+                            "resolution": "1K",
+                            "variations": 2,
+                        }
+
+                enqueued = []
+                with patch("portal_ai.main_window.list_scene_cameras", return_value=["CamA", "CamB"]), patch(
+                    "portal_ai.main_window.CameraBatchDialog", _FakeCamDlg
+                ), patch(
+                    "portal_ai.main_window.exec_dialog", return_value=QtWidgets.QDialog.Accepted
+                ), patch(
+                    "portal_ai.main_window.is_in_3dsmax", return_value=True
+                ), patch(
+                    "portal_ai.main_window.capture_viewport_state",
+                    return_value={"camera_name": "OrigCam"},
+                ), patch(
+                    "portal_ai.main_window.restore_viewport_state",
+                    side_effect=lambda st: restored_states.append(st) or True,
+                ), patch(
+                    "portal_ai.main_window.set_active_viewport_camera",
+                    side_effect=lambda c: switched.append(c) or True,
+                ), patch(
+                    "portal_ai.main_window.grab_viewport", side_effect=_fake_grab_vp
+                ), patch.object(
+                    win, "_enqueue_jobs", side_effect=lambda j: enqueued.extend(j)
+                ):
+                    win._on_open_camera_batch()
+
+                # 2 unique cameras x 2 variations = 4 jobs, but only 2 viewport grabs upfront!
+                self.assertEqual(grabbed, ["CamA", "CamB"])
+                self.assertEqual(len(enqueued), 4)
+                self.assertTrue(all(j["input_bytes"] is not None for j in enqueued))
+                self.assertEqual(restored_states, [{"camera_name": "OrigCam"}])
+                win.close()
+
+    def test_highres_4k_12k_local_1to1_edit_crop_percent_feather_and_to_mask(self):
+        _ensure_qapp()
+        from unittest.mock import patch
+        import portal_ai.config as cfg_mod
+        from portal_ai.main_window import PortalAIWindow
+        from portal_ai.mask_tools import (
+            composite_masked_result,
+            compute_feather_px_from_bbox,
+        )
+        from portal_ai.qt_compat import QtCore, QtGui
+
+        # 1. composite_masked_result NEVER downgrades a 4K original down to a 1K AI result
+        orig_4k = _make_test_image(2048, 1152, QtGui.QColor(30, 60, 90))
+        ai_1k = _make_test_image(512, 288, QtGui.QColor(210, 80, 40))
+        mask_4k = QtGui.QImage(2048, 1152, QtGui.QImage.Format_Grayscale8)
+        mask_4k.fill(0)
+        mp = QtGui.QPainter(mask_4k)
+        mp.fillRect(800, 400, 400, 300, QtGui.QColor(255, 255, 255))
+        mp.end()
+        comp = composite_masked_result(orig_4k, ai_1k, mask_4k, feather_px=12)
+        self.assertEqual((comp.width(), comp.height()), (2048, 1152))
+        self.assertEqual(comp.pixelColor(20, 20).getRgb()[:3], (30, 60, 90))
+        self.assertGreater(comp.pixelColor(1000, 550).red(), 180)
+
+        # 2. Percentage feather scales cleanly as total visual transition width (radius = 0.25 * pct)
+        self.assertEqual(compute_feather_px_from_bbox((100, 299, 100, 299), 8.0), 4)
+        self.assertEqual(compute_feather_px_from_bbox((1000, 2199, 1000, 2199), 8.0), 24)
+        self.assertEqual(compute_feather_px_from_bbox((100, 299, 100, 299), 0.0), 0)
+
+        # 3. Edit Studio 1:1 local crop on 4K canvas with 1K generation + -> Input layer preservation + To Mask
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cfg_mod, "get_default_ini_path", return_value=os.path.join(tmp, "p.ini")):
+                win = PortalAIWindow()
+                win.config.output_folder = tmp
+                win.config.gemini_api_key = "AIzaTestKey1234567890"
+                win.api_key_edit.setText(win.config.gemini_api_key)
+                win.config.resolution = "1K"
+                win.res_1k.setChecked(True)
+                win.feather_slider.setValue(8)
+                self.assertEqual(win.feather_val_lbl.text(), "8%")
+                self.assertEqual(win.layer_feather_slider.maximum(), 240)
+
+                in_p = os.path.join(tmp, "room_4k.png")
+                orig_4k.save(in_p, "PNG")
+                self.assertTrue(win.load_input_from_file(in_p))
+
+                # Select a small sofa box (300x200) on right side and queue Recolor (Layer 1)
+                win.edit_tools_toggle_btn.setChecked(True)
+                win.preview_canvas.set_edit_selection(QtCore.QRectF(1400, 500, 300, 200))
+                win._on_edit_recolor()
+                self.assertEqual(len(win._edit_queue), 1)
+
+                dispatched = []
+                with patch.object(win, "_enqueue_jobs", side_effect=lambda j: dispatched.extend(j)):
+                    win._on_edit_generate_queue()
+                self.assertEqual(len(dispatched), 1)
+                job = dispatched[0]
+                cr = job["crop_rect"]
+                self.assertIsNotNone(cr)
+                self.assertEqual(cr.width(), cr.height())
+                self.assertLess(cr.width(), 1152)
+                self.assertEqual(job["send_width"], job["send_height"])
+                self.assertEqual(job["feather_px"], 4)  # 8% total width -> 4px blur radius on 200px selection
+                self.assertIn("1:1 crop", job["label"])
+                self.assertIn("2048×1152", job["label"])
+
+                # Simulate 1K (512x512) AI response returning recolored right sofa -> final output stays 2048x1152!
+                patch_1k = _make_test_image(512, 512, QtGui.QColor(220, 50, 60))
+                buf = QtCore.QBuffer()
+                buf.open(QtCore.QIODevice.WriteOnly)
+                patch_1k.save(buf, "PNG")
+                patch_bytes = bytes(buf.data())
+
+                win._active_job = job
+                win._cancel_event = None
+                win._on_generation_succeeded(
+                    patch_bytes, ".png", {"model": "gemini-nano-banana-3", "resolution": "1K"}
+                )
+                self.assertEqual((win._result_img.width(), win._result_img.height()), (2048, 1152))
+                self.assertEqual(win._result_img.pixelColor(20, 20).getRgb()[:3], (30, 60, 90))
+                self.assertGreater(win._result_img.pixelColor(1550, 600).red(), 190)
+                self.assertEqual(len(win._layers), 1)
+                self.assertEqual(win._layers[0].crop_rect, cr)
+                self.assertEqual(win._layers[0].crop_base_size, QtCore.QSize(2048, 1152))
+
+                # 4. Promote Result -> Input MUST preserve Layer 1 non-destructively!
+                win._on_use_result_as_input()
+                self.assertEqual(len(win._layers), 1)
+                self.assertIsNotNone(win._layer_base_img)
+                # Input preview now shows Layer 1 (right sofa red) so AI sees it for next masked edit
+                self.assertGreater(win._composed_input_img.pixelColor(1550, 600).red(), 190)
+                # Original base stays untouched blue-grey
+                self.assertEqual(win._layer_base_img.pixelColor(1550, 600).getRgb()[:3], (30, 60, 90))
+
+                # 5. Add a 2nd Brush Mask edit on LEFT side (green) -> stacks as Layer 2 while Layer 1 stays editable!
+                left_mask = QtGui.QImage(2048, 1152, QtGui.QImage.Format_Grayscale8)
+                left_mask.fill(0)
+                lp = QtGui.QPainter(left_mask)
+                lp.fillRect(200, 500, 300, 200, QtGui.QColor(255, 255, 255))
+                lp.end()
+                patch_left = _make_test_image(512, 512, QtGui.QColor(40, 210, 70))
+                buf2 = QtCore.QBuffer()
+                buf2.open(QtCore.QIODevice.WriteOnly)
+                patch_left.save(buf2, "PNG")
+                win._active_job = {
+                    "job_id": "Q2",
+                    "edit_kind": "",
+                    "input_img": win._composed_input_img,
+                    "mask_img": left_mask,
+                    "crop_rect": QtCore.QRect(50, 350, 600, 600),
+                    "crop_base_size": QtCore.QSize(2048, 1152),
+                    "feather_px": 4,
+                    "is_batch_or_multi": False,
+                    "user_prompt": "add woman on left sofa",
+                    "model": "gemini-nano-banana-3",
+                    "resolution": "1K",
+                    "source": "Viewport",
+                    "channel": "File",
+                    "background": False,
+                    "input_width": 2048,
+                    "input_height": 1152,
+                }
+                win._on_generation_succeeded(
+                    bytes(buf2.data()), ".png", {"model": "gemini-nano-banana-3", "resolution": "1K"}
+                )
+                # Both Layer 1 (right red) AND Layer 2 (left green) exist and show together!
+                self.assertEqual(len(win._layers), 2)
+                self.assertGreater(win._result_img.pixelColor(1550, 600).red(), 190)
+                self.assertGreater(win._result_img.pixelColor(350, 600).green(), 180)
+                # Turning OFF Layer 1 restores ONLY right side to original (30,60,90) while keeping Layer 2 green!
+                win._layers[0].enabled = False
+                win._recomposite_layers(full_res=True, ensure_result_view=False)
+                self.assertEqual(win._result_img.pixelColor(1550, 600).getRgb()[:3], (30, 60, 90))
+                self.assertGreater(win._result_img.pixelColor(350, 600).green(), 180)
+                # Input also stayed live-synced when Layer 1 was hidden
+                self.assertEqual(win._composed_input_img.pixelColor(1550, 600).getRgb()[:3], (30, 60, 90))
+
+                # 6. Edit Studio "To Mask" converts box selection cleanly into Brush Mask
+                win.edit_tools_toggle_btn.setChecked(True)
+                win.preview_canvas.set_edit_selection(QtCore.QRectF(400, 300, 200, 150))
+                win._on_edit_convert_to_mask()
+                self.assertTrue(win.mask_toggle_btn.isChecked())
+                bmask = win.preview_canvas.get_mask_image()
+                self.assertIsNotNone(bmask)
+                self.assertGreater(bmask.pixelColor(500, 375).red(), 200)
+                self.assertEqual(bmask.pixelColor(20, 20).red(), 0)
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -242,6 +242,10 @@ class PortalAIConfig:
         self.bak_path = self.ini_path + ".bak"
         self._last_saved_content: Optional[str] = None
         self._has_saved_source: bool = False
+        self._loaded_mtime: float = 0.0
+        self._baseline_saved_prompts: Dict[str, str] = {}
+        self._baseline_recent_folders: List[str] = []
+        self._baseline_total_spend_usd: float = 0.0
 
         # [API]
         self.provider: str = PROVIDER_GEMINI
@@ -293,6 +297,7 @@ class PortalAIConfig:
         self.check_updates_on_startup: bool = True
         self.skipped_update_version: str = ""
         self.last_update_check_ts: float = 0.0
+        self.edit_protect_outside: bool = True
 
         # [RecentFolders]
         self.recent_folders: List[str] = []
@@ -315,6 +320,7 @@ class PortalAIConfig:
             return
 
         cp = None
+        loaded_path = ""
         for path in candidates:
             parser = configparser.ConfigParser(interpolation=None)
             parser.optionxform = str
@@ -323,6 +329,7 @@ class PortalAIConfig:
                     parser.read_file(fh)
                 if parser.sections():
                     cp = parser
+                    loaded_path = path
                     break
             except Exception:
                 continue
@@ -454,6 +461,9 @@ class PortalAIConfig:
             self.last_update_check_ts = max(
                 0.0, _safe_getfloat(cp, "Settings", "last_update_check_ts", 0.0)
             )
+            self.edit_protect_outside = _safe_getbool(
+                cp, "Settings", "edit_protect_outside", True
+            )
 
         if cp.has_section("RecentFolders"):
             folders = []
@@ -484,6 +494,13 @@ class PortalAIConfig:
                 self.saved_prompts = prompts
 
         self._last_saved_content = self._serialize()
+        self._baseline_saved_prompts = dict(self.saved_prompts)
+        self._baseline_recent_folders = list(self.recent_folders)
+        self._baseline_total_spend_usd = float(self.total_spend_usd)
+        try:
+            self._loaded_mtime = os.path.getmtime(loaded_path) if loaded_path else 0.0
+        except OSError:
+            self._loaded_mtime = 0.0
 
     def _serialize(self) -> str:
         cp = configparser.ConfigParser(interpolation=None)
@@ -540,6 +557,7 @@ class PortalAIConfig:
             "check_updates_on_startup": "true" if self.check_updates_on_startup else "false",
             "skipped_update_version": str(self.skipped_update_version or ""),
             "last_update_check_ts": f"{float(self.last_update_check_ts or 0.0):.0f}",
+            "edit_protect_outside": "true" if self.edit_protect_outside else "false",
         }
 
         cp["RecentFolders"] = {
@@ -556,8 +574,78 @@ class PortalAIConfig:
         cp.write(buf)
         return buf.getvalue()
 
+    def _merge_external_changes_before_save(self) -> None:
+        """Preserve presets, recent folders, and spend saved by another open 3ds Max instance."""
+        if not os.path.isfile(self.ini_path):
+            return
+        try:
+            disk_mtime = os.path.getmtime(self.ini_path)
+        except OSError:
+            return
+        if self._loaded_mtime > 0.0 and disk_mtime <= self._loaded_mtime + 1e-6:
+            return
+
+        disk_cp = configparser.ConfigParser(interpolation=None)
+        disk_cp.optionxform = str
+        try:
+            with open(self.ini_path, "r", encoding="utf-8") as fh:
+                disk_cp.read_file(fh)
+        except Exception:
+            return
+
+        # 3-way merge SavedPrompts so concurrent Max instances never wipe each other's presets
+        if disk_cp.has_section("SavedPrompts"):
+            disk_prompts: Dict[str, str] = {}
+            if disk_cp.has_option("SavedPrompts", "__prompts_json__"):
+                try:
+                    pairs = json.loads(disk_cp.get("SavedPrompts", "__prompts_json__"))
+                    if isinstance(pairs, list):
+                        for entry in pairs:
+                            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                                k = str(entry[0])
+                                if k.strip():
+                                    disk_prompts[k] = str(entry[1])
+                except Exception:
+                    disk_prompts = {}
+            else:
+                for name, raw_val in disk_cp.items("SavedPrompts"):
+                    disk_prompts[name] = self._decode_text(raw_val)
+
+            merged_prompts = dict(disk_prompts)
+            for old_k in self._baseline_saved_prompts:
+                if old_k not in self.saved_prompts:
+                    merged_prompts.pop(old_k, None)
+            for k, v in self.saved_prompts.items():
+                if k not in self._baseline_saved_prompts or self._baseline_saved_prompts[k] != v:
+                    merged_prompts[k] = v
+            self.saved_prompts = merged_prompts
+
+        # Merge RecentFolders keeping local recents first
+        if disk_cp.has_section("RecentFolders"):
+            disk_folders = [
+                val.strip()
+                for _, val in disk_cp.items("RecentFolders")
+                if val and val.strip()
+            ]
+            merged_folders = list(self.recent_folders)
+            seen_norm = {os.path.normcase(f) for f in merged_folders}
+            for df in disk_folders:
+                nk = os.path.normcase(df)
+                if nk not in seen_norm:
+                    seen_norm.add(nk)
+                    merged_folders.append(df)
+            self.recent_folders = merged_folders[:MAX_RECENT_FOLDERS]
+
+        # Merge total spend monotonically across instances
+        if disk_cp.has_section("Settings"):
+            disk_spend = max(0.0, _safe_getfloat(disk_cp, "Settings", "total_spend_usd", 0.0))
+            local_delta = max(0.0, float(self.total_spend_usd) - float(self._baseline_total_spend_usd))
+            if disk_spend > self._baseline_total_spend_usd:
+                self.total_spend_usd = round(disk_spend + local_delta, 4)
+
     def save(self, force: bool = False) -> None:
         """Atomically save configuration and maintain a .bak backup (never retaining removed keys)."""
+        self._merge_external_changes_before_save()
         content = self._serialize()
         if not force and content == self._last_saved_content and os.path.isfile(self.ini_path):
             return
@@ -565,12 +653,12 @@ class PortalAIConfig:
         parent = os.path.dirname(os.path.abspath(self.ini_path))
         os.makedirs(parent, exist_ok=True)
 
-        tmp_path = self.ini_path + ".tmp"
+        tmp_path = f"{self.ini_path}.{os.getpid()}.tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8") as fh:
                 fh.write(content)
 
-            if not self.gemini_api_key.strip():
+            if not self.gemini_api_key.strip() and not self.runninghub_api_key.strip():
                 # Never leave a removed API key behind in .bak
                 if os.path.isfile(self.bak_path):
                     try:
@@ -585,6 +673,13 @@ class PortalAIConfig:
 
             os.replace(tmp_path, self.ini_path)
             self._last_saved_content = content
+            self._baseline_saved_prompts = dict(self.saved_prompts)
+            self._baseline_recent_folders = list(self.recent_folders)
+            self._baseline_total_spend_usd = float(self.total_spend_usd)
+            try:
+                self._loaded_mtime = os.path.getmtime(self.ini_path)
+            except OSError:
+                self._loaded_mtime = 0.0
         except Exception:
             if os.path.isfile(tmp_path):
                 try:

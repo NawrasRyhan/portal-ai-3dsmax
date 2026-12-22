@@ -298,6 +298,7 @@ def generate_image_via_agy_sync(
     upscale_mode: bool = False,
     raw_prompt: bool = False,
     square_padded: bool = False,
+    padded_ratio: str = "",
     cancel_event: Optional[threading.Event] = None,
     proc_holder: Optional[List[Optional[subprocess.Popen]]] = None,
     timeout: int = 240,
@@ -366,8 +367,10 @@ def generate_image_via_agy_sync(
                 f"- {', '.join(f'`{p}`' for p in ref_paths)} are style/mood/material reference image(s)."
             )
         if square_padded:
+            r_lbl = (padded_ratio or aspect_ratio or "1:1").strip()
+            frame_desc = "1:1 square" if r_lbl == "1:1" else f"{r_lbl} frame"
             extra_notes.append(
-                "- The input image is centered inside a 1:1 square with solid pure black padding bars. "
+                f"- The input image is centered inside a {frame_desc} with solid pure black padding bars. "
                 "Keep those solid pure black bars completely black and straight at their exact borders; "
                 "only edit inside the central image area with zero zoom or offset."
             )

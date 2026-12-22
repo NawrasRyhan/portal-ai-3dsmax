@@ -58,16 +58,29 @@ from .edit_tools import (
     build_layer_decompose_prompt,
     build_move_prompt,
     build_multi_edit_prompt,
+    build_edit_ops_crop_rect,
+    build_edit_ops_protection_mask,
     build_recolor_prompt,
     build_remove_prompt,
     build_replace_prompt,
+    compute_edit_ops_feather_px,
+    crop_edit_ops_to_rect,
     render_multi_edit_markup,
     render_visual_markup,
 )
-from .gemini_client import GeminiWorker, PromptEnhanceWorker, estimate_cost_usd
+from .gemini_client import (
+    GeminiWorker,
+    PromptEnhanceWorker,
+    estimate_cost_usd,
+    select_aspect_ratio,
+)
 from .history import HistoryEntry, HistoryManager, get_default_cache_root
 from .layer_stack import EditLayer, composite_layer_stack
-from .mask_tools import WireColorMaskDialog, compute_mask_crop_rect
+from .mask_tools import (
+    WireColorMaskDialog,
+    compute_feather_px_from_mask,
+    compute_mask_crop_rect,
+)
 from .presets_dialog import PresetsManagerDialog
 from .presets_panel import PresetsBrowserPanel
 from .preview_widget import PreviewCanvas
@@ -92,6 +105,7 @@ from .renderer_bridge import (
     VIEWPORT_CHANNELS,
     VRAY_CHANNELS,
     ContourSettings,
+    capture_viewport_state,
     compose_input_image,
     composite_flat_with_contours,
     detect_active_renderer,
@@ -103,10 +117,13 @@ from .renderer_bridge import (
     grab_wirecolor_pass,
     is_in_3dsmax,
     list_scene_cameras,
+    pad_image_to_aspect_ratio,
     pad_image_to_square,
+    restore_viewport_state,
     send_to_vray_vfb,
     set_active_viewport_camera,
     setup_render_elements,
+    uncrop_image_from_padding,
     uncrop_image_from_square,
 )
 from .styles import get_dark_stylesheet
@@ -458,6 +475,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
         # Non-destructive Edit Layers (bottom-to-top order)
         self._layers: List[EditLayer] = []
+        self._layer_base_img: Optional[QtGui.QImage] = None
+        self._layers_synced_to_input: bool = False
         self._next_layer_id: int = 1
         self._layers_dirty: bool = False
         self._result_is_proxy: bool = False
@@ -495,8 +514,10 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self._queue_paused: bool = False
         self._cancel_all_requested: bool = False
         self._camera_batch_locked_refs: Dict[str, Tuple[bytes, str]] = {}
+        self._camera_batch_locked_origin: Dict[str, str] = {}
         self._batch_input_cache_paths: Dict[str, str] = {}
         self._camera_batch_locked_ref_payload: Optional[Tuple[bytes, str]] = None
+        self._camera_batch_locked_origin_cam: str = ""
         self._batch_input_cache_path: str = ""
         self._total_jobs: int = 0
         self._completed_jobs: int = 0
@@ -834,7 +855,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         chk_row.setSpacing(8)
         self.pad_square_chk = QtWidgets.QCheckBox("Lock Alignment")
         self.pad_square_chk.setToolTip(
-            "Experimental: pads to 1:1 square to prevent geometry drift on custom aspect ratios"
+            "Pads minimally to the nearest supported aspect ratio to prevent zoom/crop drift "
+            "(0% padding if your render already matches a standard ratio like 16:9)"
         )
         self.pad_square_chk.toggled.connect(self._on_pad_square_toggled)
         self.chain_turn_chk = QtWidgets.QCheckBox("Chain Turn")
@@ -1362,10 +1384,13 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         mb_row2.addSpacing(8)
         mb_row2.addWidget(QtWidgets.QLabel("Feather:"))
         self.feather_slider = QtWidgets.QSlider(Qt.Horizontal)
-        self.feather_slider.setRange(0, 32)
-        self.feather_slider.setValue(8)
+        self.feather_slider.setRange(0, 20)
+        self.feather_slider.setValue(5)
         self.feather_slider.setFixedWidth(dp(84))
-        self.feather_val_lbl = QtWidgets.QLabel("8 px")
+        self.feather_slider.setToolTip(
+            "Feather width as a percentage of the selection size (5–10% recommended — scales automatically from 1K to 12K)"
+        )
+        self.feather_val_lbl = QtWidgets.QLabel("5%")
         self.feather_val_lbl.setFixedWidth(dp(36))
         self.feather_slider.valueChanged.connect(self._on_feather_slider_changed)
         mb_row2.addWidget(self.feather_slider)
@@ -1374,7 +1399,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         mb_row2.addSpacing(6)
         mb_row2.addWidget(QtWidgets.QLabel("Margin:"))
         self.crop_margin_slider = QtWidgets.QSlider(Qt.Horizontal)
-        self.crop_margin_slider.setRange(10, 80)
+        self.crop_margin_slider.setRange(0, 80)
         self.crop_margin_slider.setValue(35)
         self.crop_margin_slider.setFixedWidth(dp(68))
         self.crop_margin_slider.setToolTip(
@@ -1499,6 +1524,22 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self.edit_show_boxes_btn.setToolTip("Show or hide queued edit boxes on the canvas")
         self.edit_show_boxes_btn.toggled.connect(lambda checked: self.preview_canvas.set_queued_edits_visible(checked))
         eb_row1.addWidget(self.edit_show_boxes_btn)
+
+        self.edit_protect_outside_chk = QtWidgets.QCheckBox("Protect Outside")
+        self.edit_protect_outside_chk.setToolTip(
+            "Keep untouched pixels 100% original by compositing Edit Studio results inside a "
+            "feathered mask around your selected boxes/objects (saved as a toggleable Edit Layer)"
+        )
+        self.edit_protect_outside_chk.toggled.connect(self._on_edit_protect_outside_toggled)
+        eb_row1.addWidget(self.edit_protect_outside_chk)
+
+        self.edit_to_mask_btn = QtWidgets.QPushButton("To Mask")
+        self.edit_to_mask_btn.setObjectName("GhostBtn")
+        self.edit_to_mask_btn.setToolTip(
+            "Convert the current Edit Studio box/selection (or queued boxes) into a Brush Mask so you can refine edges by hand"
+        )
+        self.edit_to_mask_btn.clicked.connect(self._on_edit_convert_to_mask)
+        eb_row1.addWidget(self.edit_to_mask_btn)
         eb_outer.addLayout(eb_row1)
 
         eb_row2 = _FlowLayout(h_spacing=5, v_spacing=4)
@@ -1735,7 +1776,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self.layers_list = QtWidgets.QListWidget()
         self.layers_list.itemChanged.connect(self._on_layer_item_changed)
         self.layers_list.currentRowChanged.connect(self._on_layer_selected)
-        self.layers_list.itemDoubleClicked.connect(self._on_rename_layer)
+        self.layers_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.layers_list.customContextMenuRequested.connect(self._on_layers_context_menu)
         lay_layout.addWidget(self.layers_list, 1)
 
         self.layer_opacity_label = QtWidgets.QLabel("Opacity: —")
@@ -1750,7 +1792,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self.layer_feather_label = QtWidgets.QLabel("Feather: —")
         lay_layout.addWidget(self.layer_feather_label)
         self.layer_feather_slider = QtWidgets.QSlider(Qt.Horizontal)
-        self.layer_feather_slider.setRange(0, 32)
+        self.layer_feather_slider.setRange(0, 240)
         self.layer_feather_slider.setValue(8)
         self.layer_feather_slider.valueChanged.connect(self._on_layer_feather_changed)
         self.layer_feather_slider.sliderReleased.connect(self._on_layer_slider_released)
@@ -1875,6 +1917,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self.raw_prompt_btn.setChecked(False)
         self.photoreal_btn.setChecked(self.config.photorealism)
         self.pad_square_chk.setChecked(self.config.pad_square)
+        self.edit_protect_outside_chk.setChecked(bool(self.config.edit_protect_outside))
 
         self.presets_panel.set_prompts(self.config.saved_prompts)
         self.prompt_edit.setPlainText(self.config.last_prompt)
@@ -2447,6 +2490,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self, *, interaction_id: str = "", clear_mask: bool = True
     ) -> None:
         self._layers.clear()
+        self._layer_base_img = None
+        self._layers_synced_to_input = False
         self._layers_dirty = False
         self._result_is_proxy = False
         self._editing_mask_layer_id = None
@@ -2776,8 +2821,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
     @Slot(int)
     def _on_feather_slider_changed(self, value: int) -> None:
-        self.feather_val_lbl.setText(f"{value} px")
-        self.preview_canvas.set_crop_feather_px(value)
+        self.feather_val_lbl.setText(f"{value}%")
+        self.preview_canvas.set_crop_feather_pct(float(value))
         self._update_mask_status_label()
 
     @Slot(int)
@@ -3025,18 +3070,29 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         finally:
             self._syncing_layer_ui = False
 
+    def _active_layer_base_img(self) -> Optional[QtGui.QImage]:
+        if self._layer_base_img is not None and not self._layer_base_img.isNull():
+            return self._layer_base_img
+        return self._composed_input_img
+
     def _recomposite_layers(self, *, full_res: bool = True, ensure_result_view: bool = False) -> None:
-        if self._composed_input_img is None or self._composed_input_img.isNull():
+        base_img = self._active_layer_base_img()
+        if base_img is None or base_img.isNull():
             return
         if not self._layers:
             return
         max_dim = None if full_res else 1280
-        comp = composite_layer_stack(self._composed_input_img, self._layers, max_preview_dim=max_dim)
+        comp = composite_layer_stack(base_img, self._layers, max_preview_dim=max_dim)
         if not comp.isNull():
             self._result_img = comp
             self._result_is_proxy = not full_res
             if full_res:
                 self._current_result_path = ""
+                if self._layers_synced_to_input:
+                    self._raw_input_img = comp
+                    self._composed_input_img = comp
+                    self._current_input_size = (comp.width(), comp.height())
+                    self.preview_canvas.set_input_image(comp, reset_view=False)
             self.preview_canvas.set_result_image(comp, reset_view=False)
             if ensure_result_view and self.preview_canvas.mode() not in ("ab", "ghost", "diff"):
                 self._switch_to_mode("result")
@@ -3079,7 +3135,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self._sync_layer_controls()
 
     @Slot(object)
-    def _on_rename_layer(self, _item: QtWidgets.QListWidgetItem) -> None:
+    def _on_rename_layer(self, _item: Optional[QtWidgets.QListWidgetItem] = None) -> None:
         lay = self._selected_layer()
         if lay is None:
             return
@@ -3090,6 +3146,59 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             lay.name = new_name.strip()
             self._layers_dirty = True
             self._refresh_layers_list(select_layer_id=lay.layer_id)
+
+    @Slot(QtCore.QPoint)
+    def _on_layers_context_menu(self, pos: QtCore.QPoint) -> None:
+        item = self.layers_list.itemAt(pos)
+        if item is None:
+            return
+        self.layers_list.setCurrentItem(item)
+        lay = self._selected_layer()
+        if lay is None:
+            return
+        idx = self._layers.index(lay)
+        menu = QtWidgets.QMenu(self)
+        act_rename = menu.addAction("Rename Layer...")
+        act_toggle = menu.addAction("Hide Layer" if lay.enabled else "Show Layer")
+        if self._editing_mask_layer_id == lay.layer_id:
+            act_mask = menu.addAction("Apply Layer Mask")
+        else:
+            act_mask = menu.addAction("Edit Layer Mask")
+        menu.addSeparator()
+        act_up = menu.addAction("Move Up")
+        act_up.setEnabled(idx < len(self._layers) - 1)
+        act_down = menu.addAction("Move Down")
+        act_down.setEnabled(idx > 0)
+        act_reset_off = None
+        if lay.offset_x != 0 or lay.offset_y != 0:
+            act_reset_off = menu.addAction("Reset Offset (0, 0)")
+        menu.addSeparator()
+        act_delete = menu.addAction("Delete Layer")
+
+        chosen = exec_menu(menu, self.layers_list.mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == act_rename:
+            self._on_rename_layer(item)
+        elif chosen == act_toggle:
+            item.setCheckState(Qt.Unchecked if lay.enabled else Qt.Checked)
+        elif chosen == act_mask:
+            if self._editing_mask_layer_id == lay.layer_id:
+                self._on_apply_layer_mask()
+            else:
+                self._on_edit_layer_mask()
+        elif chosen == act_up:
+            self._move_selected_layer(1)
+        elif chosen == act_down:
+            self._move_selected_layer(-1)
+        elif act_reset_off is not None and chosen == act_reset_off:
+            lay.offset_x = 0
+            lay.offset_y = 0
+            self._layers_dirty = True
+            self._sync_layer_controls()
+            self._recomposite_layers(full_res=True, ensure_result_view=True)
+        elif chosen == act_delete:
+            self._on_delete_selected_layer()
 
     @Slot(int)
     def _on_layer_opacity_changed(self, value: int) -> None:
@@ -3209,7 +3318,15 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self._recomposite_layers(full_res=True, ensure_result_view=True)
         else:
             # Revert result cleanly when last layer is removed
-            self._result_img = self._composed_input_img
+            base_clean = self._active_layer_base_img()
+            self._result_img = base_clean
+            if self._layers_synced_to_input and base_clean is not None and not base_clean.isNull():
+                self._raw_input_img = base_clean
+                self._composed_input_img = base_clean
+                self._current_input_size = (base_clean.width(), base_clean.height())
+                self.preview_canvas.set_input_image(base_clean, reset_view=False)
+            self._layer_base_img = None
+            self._layers_synced_to_input = False
             self._result_is_proxy = False
             self._current_result_path = ""
             self.preview_canvas.set_result_image(self._result_img, reset_view=False)
@@ -3229,7 +3346,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             name=name,
             result_img=src_img,
             mask_img=mask,
-            feather_px=self.feather_slider.value(),
+            feather_px=compute_feather_px_from_mask(mask, float(self.feather_slider.value())),
             opacity=1.0,
             prompt=self.prompt_edit.toPlainText(),
             result_path=self._current_result_path,
@@ -3261,7 +3378,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             name="Original Input",
             result_img=self._composed_input_img,
             mask_img=mask,
-            feather_px=self.feather_slider.value(),
+            feather_px=compute_feather_px_from_mask(mask, float(self.feather_slider.value())),
             opacity=default_opacity,
             prompt="Original Input",
         )
@@ -3277,13 +3394,14 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self._set_status("No Result image to save to History.")
             return
         with self._busy_cursor("Saving to History..."):
+            base_img = self._active_layer_base_img()
             if (
                 self._layers
                 and self._result_is_proxy
-                and self._composed_input_img is not None
-                and not self._composed_input_img.isNull()
+                and base_img is not None
+                and not base_img.isNull()
             ):
-                comp = composite_layer_stack(self._composed_input_img, self._layers)
+                comp = composite_layer_stack(base_img, self._layers)
             else:
                 comp = self._result_img
             if comp.isNull():
@@ -3444,8 +3562,38 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             return
         if self._result_img is None or self._result_img.isNull():
             return
-        if not self._confirm_discard_layers_if_needed():
+
+        if self._layers:
+            # Non-destructive promotion: keep original base + all Edit Layers live so user can
+            # stack more edits AND still toggle, tweak feather/offset/mask, or delete earlier layers!
+            if self._editing_mask_layer_id is not None:
+                self._on_apply_layer_mask()
+            base_img = self._active_layer_base_img()
+            if base_img is not None and not base_img.isNull():
+                self._layer_base_img = base_img
+            if self._result_is_proxy:
+                self._recomposite_layers(full_res=True, ensure_result_view=False)
+            promoted = self._result_img
+            if promoted is None or promoted.isNull():
+                return
+            self._vp_color_pass_img = None
+            self._vp_objid_pass_img = None
+            self._raw_input_img = promoted
+            self._alpha_input_img = None
+            self._composed_input_img = promoted
+            self._current_input_size = (promoted.width(), promoted.height())
+            self._layers_synced_to_input = True
+            self.preview_canvas.clear_custom_compare()
+            self.preview_canvas.reset_mask_history()
+            self.preview_canvas.clear_mask(record_undo=False)
+            self.preview_canvas.set_input_image(promoted, reset_view=False)
+            self._switch_to_mode("input")
+            self._update_action_states()
+            self._set_status(
+                f"Result promoted to Input — {len(self._layers)} Edit Layer(s) preserved."
+            )
             return
+
         self._vp_color_pass_img = None
         self._vp_objid_pass_img = None
         self._raw_input_img = self._result_img
@@ -3543,12 +3691,18 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         send_res = self._result_img
         send_geo = self._composed_input_img
         pad_info = None
+        pad_ratio = ""
+        upscale_model = (
+            "gemini-nano-banana-2.1"
+            if self.config.model in ("gemini-3.1-flash-lite-image", ANTIGRAVITY_CLI_MODEL)
+            else self.config.model
+        )
         try:
             with self._busy_cursor(f"Preparing {res_u} upscale payload..."):
                 if self.pad_square_chk.isChecked():
-                    send_res, pad_info = pad_image_to_square(send_res)
+                    send_res, pad_info, pad_ratio = self._pad_for_model(send_res, upscale_model)
                     if pad_info is not None:
-                        send_geo, _ = pad_image_to_square(send_geo)
+                        send_geo, _ = pad_image_to_aspect_ratio(send_geo, pad_ratio, tolerance=0.0)
                 in_bytes, in_mime = qimage_to_payload_bytes(send_res)
                 geo_bytes, geo_mime = qimage_to_payload_bytes(send_geo)
                 refs = self._load_reference_payloads()
@@ -3565,17 +3719,14 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             "mask_img": None,
             "mask_bytes": None,
             "square_pad_info": pad_info,
+            "padded_ratio": pad_ratio if pad_info is not None else "",
             "feather_px": 0,
             "user_prompt": self.prompt_edit.toPlainText(),
             "photorealism": False,
             "raw_prompt": False,
             "upscale_mode": True,
             "is_batch_or_multi": False,
-            "model": (
-                "gemini-nano-banana-2.1"
-                if self.config.model in ("gemini-3.1-flash-lite-image", ANTIGRAVITY_CLI_MODEL)
-                else self.config.model
-            ),
+            "model": upscale_model,
             "resolution": res_u,
             "previous_interaction_id": None,
             "reference_payloads": refs,
@@ -4433,6 +4584,58 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             )
 
     @Slot()
+    def _on_edit_convert_to_mask(self) -> None:
+        """Convert active Edit Studio box/segment selection (or queued edit boxes) into a Brush Mask."""
+        target = self._get_edit_target_image()
+        if target is None or target.isNull():
+            self._set_status("Grab or load an image first.", is_error=True)
+            return
+        ops: List[PendingEditOp] = []
+        if self.preview_canvas.has_edit_selection():
+            sel_box = self.preview_canvas.get_selection_box()
+            seg_mask = self.preview_canvas.get_segment_mask()
+            if seg_mask is not None and not seg_mask.isNull() and seg_mask.size() != target.size():
+                seg_mask = seg_mask.scaled(target.size(), Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            ops.append(
+                PendingEditOp(
+                    op_id=0,
+                    kind="replace",
+                    sel_box=sel_box,
+                    mask_img=seg_mask,
+                )
+            )
+        elif self._edit_queue:
+            ops = list(self._edit_queue)
+
+        if not ops:
+            self._set_status("Draw a box, click a segment, or queue an edit first.", is_error=True)
+            return
+
+        mask_img = build_edit_ops_protection_mask(target.size(), ops, dilate_px=0)
+        if mask_img is None or mask_img.isNull():
+            self._set_status("Could not build a mask from the current selection.", is_error=True)
+            return
+
+        self.preview_canvas.set_mask_image(mask_img, record_undo=True)
+        self._on_show_mask_toggled(True)
+        self.edit_tools_toggle_btn.setChecked(False)
+        self.mask_toggle_btn.setChecked(True)
+        self._update_mask_status_label()
+        self._set_status("Converted Edit selection into Brush Mask — paint or erase to refine edges.")
+
+    @staticmethod
+    def _payload_max_dim_for_resolution(resolution: str) -> Optional[int]:
+        """Cap ONLY temporary upload dimensions for huge 5K-12K inputs without touching full-res canvas."""
+        res_u = (resolution or "2K").strip().upper()
+        if res_u == "1K":
+            return 2048
+        if res_u == "2K":
+            return 2560
+        if res_u == "4K":
+            return 4096
+        return None
+
+    @Slot()
     def _on_edit_generate_queue(self) -> None:
         if self._is_busy():
             return
@@ -4495,11 +4698,54 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         if g_notes and any((op.note or "").strip() == g_notes for op in ops):
             g_notes = ""
 
+        res = (
+            self.config.resolution
+            if self.config.resolution in ("1K", "2K", "4K", "8K")
+            else "2K"
+        )
+        protect_outside = self.edit_protect_outside_chk.isChecked()
+        feather_pct = float(self.feather_slider.value())
+        pad_ratio = self.crop_margin_slider.value() / 100.0
+        upload_cap = self._payload_max_dim_for_resolution(res)
+
         try:
             with self._busy_cursor(f"Preparing {len(ops)} edit(s)..."):
-                in_bytes, in_mime = qimage_to_payload_bytes(target, force_png=True)
-                marked = render_multi_edit_markup(target, ops)
-                markup_bytes, _ = qimage_to_payload_bytes(marked, force_png=True)
+                eff_feather_px = compute_edit_ops_feather_px(
+                    target.size(), ops, feather_pct=feather_pct
+                )
+                protect_mask = (
+                    build_edit_ops_protection_mask(
+                        target.size(),
+                        ops,
+                        dilate_px=max(8, eff_feather_px),
+                    )
+                    if protect_outside
+                    else None
+                )
+                edit_crop_rect = (
+                    build_edit_ops_crop_rect(
+                        target.size(),
+                        ops,
+                        pad_ratio=pad_ratio,
+                        feather_px=eff_feather_px,
+                    )
+                    if protect_outside
+                    else None
+                )
+                if edit_crop_rect is not None:
+                    send_target = target.copy(edit_crop_rect)
+                    crop_ops = crop_edit_ops_to_rect(ops, edit_crop_rect, full_size=target.size())
+                    marked = render_multi_edit_markup(send_target, crop_ops)
+                else:
+                    send_target = target
+                    marked = render_multi_edit_markup(target, ops)
+
+                in_bytes, in_mime = qimage_to_payload_bytes(
+                    send_target, max_dim=upload_cap, force_png=False
+                )
+                markup_bytes, _ = qimage_to_payload_bytes(
+                    marked, max_dim=upload_cap, force_png=True
+                )
                 prompt_text = build_multi_edit_prompt(ops, global_notes=g_notes)
                 has_replace = any(op.kind == "replace" for op in ops)
                 refs = self._load_reference_payloads() if has_replace else []
@@ -4507,13 +4753,12 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self._set_status(f"Failed to prepare edits: {exc}", is_error=True)
             return
 
-        res = (
-            self.config.resolution
-            if self.config.resolution in ("1K", "2K", "4K", "8K")
-            else "2K"
-        )
         edit_kind = "multi_edit" if len(ops) > 1 else ops[0].kind
-        label = f"NB3 Multi-Edit ({len(ops)} ops)" if len(ops) > 1 else f"NB3 {ops[0].kind.title()}"
+        base_lbl = f"NB3 Multi-Edit ({len(ops)} ops)" if len(ops) > 1 else f"NB3 {ops[0].kind.title()}"
+        if edit_crop_rect is not None:
+            label = f"{base_lbl} ({res} 1:1 crop {edit_crop_rect.width()}×{edit_crop_rect.height()} → {target.width()}×{target.height()})"
+        else:
+            label = f"{base_lbl} ({res})"
         job = {
             "input_img": self._composed_input_img if self._composed_input_img is not None else target,
             "edit_base_img": target,
@@ -4523,11 +4768,13 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             "geo_ref_mime": "image/png",
             "mask_img": None,
             "mask_bytes": None,
+            "edit_composite_mask": protect_mask,
             "markup_png_bytes": markup_bytes,
-            "crop_rect": None,
+            "crop_rect": edit_crop_rect,
             "crop_base_size": target.size(),
             "square_pad_info": None,
-            "feather_px": self.feather_slider.value(),
+            "padded_ratio": "",
+            "feather_px": eff_feather_px,
             "user_prompt": prompt_text,
             "photorealism": False,
             "raw_prompt": True,
@@ -4549,8 +4796,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             "background": self.background_btn.isChecked(),
             "input_width": target.width(),
             "input_height": target.height(),
-            "send_width": target.width(),
-            "send_height": target.height(),
+            "send_width": send_target.width(),
+            "send_height": send_target.height(),
             "edit_ops_json": json.dumps([op.to_dict() for op in ops], ensure_ascii=False),
             "label": label,
         }
@@ -5037,13 +5284,44 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self._schedule_config_save()
         self._update_cost_label()
 
+    @Slot(bool)
+    def _on_edit_protect_outside_toggled(self, checked: bool) -> None:
+        if self._loading_ui:
+            return
+        self.config.edit_protect_outside = bool(checked)
+        self.config.save()
+
+    def _target_ratio_for_model(self, width: int, height: int, model: str) -> str:
+        """Return the closest supported aspect ratio string for the active model/provider."""
+        if is_gflow_model(model):
+            from .gflow_client import select_gflow_aspect_ratio
+
+            return select_gflow_aspect_ratio(width, height)
+        if model == ANTIGRAVITY_CLI_MODEL:
+            from .antigravity_client import select_agy_aspect_ratio
+
+            return select_agy_aspect_ratio(width, height)
+        if is_runninghub_model(model):
+            equiv = "gemini-nano-banana-3" if model == RH_NANO_BANANA_3_MODEL else "gemini-nano-banana-2.1"
+            return select_aspect_ratio(width, height, equiv)
+        return select_aspect_ratio(width, height, model)
+
+    def _pad_for_model(
+        self, img: QtGui.QImage, model: str
+    ) -> Tuple[QtGui.QImage, Optional[tuple], str]:
+        """Minimally pad img to the closest supported aspect ratio for model (0% if exact match)."""
+        ratio_str = self._target_ratio_for_model(img.width(), img.height(), model)
+        padded, pad_info = pad_image_to_aspect_ratio(img, ratio_str)
+        return padded, pad_info, (ratio_str if pad_info is not None else "")
+
     # ------------------------------------------------------------------ Generate & Batch Queue
     def _prepare_generation_payload(
-        self, mask_img: Optional[QtGui.QImage]
+        self, mask_img: Optional[QtGui.QImage], *, model: Optional[str] = None
     ) -> Tuple[
         Optional[QtGui.QImage],
         Optional[QtCore.QRect],
         Optional[tuple],
+        str,
         int,
         bytes,
         str,
@@ -5051,13 +5329,14 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         int,
         int,
     ]:
-        """Prepare input/mask images, 1:1 crop or alignment padding, and encoded payload bytes."""
+        """Prepare input/mask images, 1:1 crop or smart alignment padding, and encoded payload bytes."""
         assert self._composed_input_img is not None
         in_img = self._composed_input_img
         if mask_img is not None and not mask_img.isNull() and mask_img.size() != in_img.size():
             mask_img = mask_img.scaled(in_img.size(), Qt.IgnoreAspectRatio, Qt.FastTransformation)
 
-        feather_px = self.feather_slider.value()
+        feather_pct = float(self.feather_slider.value())
+        feather_px = compute_feather_px_from_mask(mask_img, feather_pct) if mask_img is not None else 0
         pad_ratio = self.crop_margin_slider.value() / 100.0
         crop_rect = (
             compute_mask_crop_rect(mask_img, pad_ratio=pad_ratio, feather_px=feather_px)
@@ -5065,6 +5344,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             else None
         )
         pad_info = None
+        padded_ratio = ""
+        active_model = model or self.config.model
         if crop_rect is not None and mask_img is not None:
             send_input_img = in_img.copy(crop_rect)
             send_mask_img: Optional[QtGui.QImage] = mask_img.copy(crop_rect)
@@ -5072,13 +5353,18 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             send_input_img = in_img
             send_mask_img = mask_img
             if self.pad_square_chk.isChecked():
-                send_input_img, pad_info = pad_image_to_square(send_input_img)
+                send_input_img, pad_info, padded_ratio = self._pad_for_model(
+                    send_input_img, active_model
+                )
                 if pad_info is not None and send_mask_img is not None:
-                    send_mask_img, _ = pad_image_to_square(send_mask_img)
+                    send_mask_img, _ = pad_image_to_aspect_ratio(
+                        send_mask_img, padded_ratio, tolerance=0.0
+                    )
 
-        in_bytes, in_mime = qimage_to_payload_bytes(send_input_img)
+        upload_cap = self._payload_max_dim_for_resolution(self.config.resolution)
+        in_bytes, in_mime = qimage_to_payload_bytes(send_input_img, max_dim=upload_cap)
         mask_bytes, _ = (
-            qimage_to_payload_bytes(send_mask_img, force_png=True)
+            qimage_to_payload_bytes(send_mask_img, max_dim=upload_cap, force_png=True)
             if send_mask_img is not None
             else (None, "")
         )
@@ -5086,6 +5372,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             mask_img,
             crop_rect,
             pad_info,
+            padded_ratio,
             feather_px,
             in_bytes,
             in_mime,
@@ -5103,6 +5390,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         mask_bytes: Optional[bytes],
         crop_rect: Optional[QtCore.QRect],
         pad_info: Optional[tuple],
+        padded_ratio: str = "",
         feather_px: int,
         user_prompt: str,
         photorealism: bool,
@@ -5128,6 +5416,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             "crop_rect": crop_rect,
             "crop_base_size": self._composed_input_img.size(),
             "square_pad_info": pad_info,
+            "padded_ratio": padded_ratio,
             "feather_px": feather_px,
             "user_prompt": user_prompt,
             "photorealism": photorealism,
@@ -5194,7 +5483,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
         if self.config.auto_grab_on_generate and is_in_3dsmax() and not self._is_busy():
             if not self.config.auto_grab_viewport_only or self.source_combo.currentText() == "Viewport":
-                self._on_grab()
+                if not self._on_grab():
+                    return
 
         if self._composed_input_img is None or self._composed_input_img.isNull():
             self._set_status("Nothing grabbed or loaded yet. Click Grab or Load File first.", is_error=True)
@@ -5221,6 +5511,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                     mask_img,
                     crop_rect,
                     pad_info,
+                    padded_ratio,
                     feather_px,
                     in_bytes,
                     in_mime,
@@ -5236,7 +5527,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         if crop_rect is not None:
             job_label = f"{self.config.resolution} (1:1 crop {send_w}x{send_h})"
         elif pad_info is not None:
-            job_label = f"{self.config.resolution} (Aligned)"
+            job_label = f"{self.config.resolution} (Aligned {padded_ratio})"
         else:
             job_label = self.config.resolution
 
@@ -5248,6 +5539,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                 mask_bytes=mask_bytes,
                 crop_rect=crop_rect,
                 pad_info=pad_info,
+                padded_ratio=padded_ratio,
                 feather_px=feather_px,
                 user_prompt=user_prompt,
                 photorealism=photoreal,
@@ -5276,7 +5568,11 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             mask_img = mask_img.scaled(
                 self._composed_input_img.size(), Qt.IgnoreAspectRatio, Qt.FastTransformation
             )
-        feather_px = self.feather_slider.value()
+        feather_px = (
+            compute_feather_px_from_mask(mask_img, float(self.feather_slider.value()))
+            if mask_img is not None
+            else 0
+        )
         pad_ratio = self.crop_margin_slider.value() / 100.0
         crop_rect = (
             compute_mask_crop_rect(mask_img, pad_ratio=pad_ratio, feather_px=feather_px)
@@ -5392,6 +5688,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                     mask_img,
                     crop_rect,
                     pad_info,
+                    padded_ratio,
                     feather_px,
                     in_bytes,
                     in_mime,
@@ -5428,6 +5725,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                         mask_bytes=mask_bytes,
                         crop_rect=crop_rect,
                         pad_info=pad_info,
+                        padded_ratio=padded_ratio,
                         feather_px=feather_px,
                         user_prompt=text,
                         photorealism=photoreal,
@@ -5701,6 +5999,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self._failed_jobs = 0
             self._batch_input_cache_path = ""
             self._camera_batch_locked_ref_payload = None
+            self._camera_batch_locked_origin_cam = ""
             self._cancel_all_requested = False
         else:
             self._total_jobs += len(jobs)
@@ -5760,9 +6059,16 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             if batch_id
             else getattr(self, "_camera_batch_locked_ref_payload", None)
         )
+        locked_origin = (
+            self._camera_batch_locked_origin.get(batch_id, "")
+            if batch_id
+            else getattr(self, "_camera_batch_locked_origin_cam", "")
+        )
         if locked_ref is None and not batch_id:
             locked_ref = getattr(self, "_camera_batch_locked_ref_payload", None)
-        if job.get("camera_look_lock") and locked_ref is not None:
+            locked_origin = getattr(self, "_camera_batch_locked_origin_cam", "")
+        same_origin_cam = bool(cam_name and locked_origin and cam_name == locked_origin)
+        if job.get("camera_look_lock") and locked_ref is not None and not same_origin_cam:
             refs = list(job.get("reference_payloads") or [])
             if locked_ref not in refs:
                 refs.insert(0, locked_ref)
@@ -5805,6 +6111,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             upscale_mode=job["upscale_mode"],
             raw_prompt=bool(job.get("raw_prompt", False)),
             square_padded=job.get("square_pad_info") is not None,
+            padded_ratio=str(job.get("padded_ratio", "") or ""),
             markup_png_bytes=job.get("markup_png_bytes"),
             thinking_level=job.get("thinking_level"),
             background_mode=job.get("background_mode"),
@@ -5881,8 +6188,10 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
     @Slot(bytes, str, dict)
     def _on_generation_succeeded(self, img_bytes: bytes, ext: str, meta: dict) -> None:
-        if self._cancel_event is not None and self._cancel_event.is_set():
-            return
+        was_cancelled_late = bool(
+            (self._cancel_event is not None and self._cancel_event.is_set())
+            or (isinstance(meta, dict) and meta.get("cancelled_late"))
+        )
 
         job = self._active_job or {}
         try:
@@ -5926,13 +6235,19 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         pad_info = job.get("square_pad_info")
         was_square_padded = pad_info is not None
         if was_square_padded:
-            raw_result_img = uncrop_image_from_square(raw_result_img, pad_info)
+            raw_result_img = uncrop_image_from_padding(raw_result_img, pad_info)
             ext = ".png"
 
         self._last_raw_result_img = raw_result_img
         self._last_raw_crop_rect = job.get("crop_rect")
         self._last_raw_crop_base_size = job.get("crop_base_size")
         final_img = raw_result_img
+        edit_comp_mask = job.get("edit_composite_mask")
+        is_edit_protected = (
+            edit_comp_mask is not None
+            and not edit_comp_mask.isNull()
+            and edit_kind in ("move", "remove", "recolor", "replace", "multi_edit")
+        )
         is_masked = (
             job.get("mask_img") is not None
             and edit_kind not in ("cutout", "decompose", "remove", "recolor", "replace", "multi_edit")
@@ -5960,6 +6275,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                 )
             if self._layers:
                 base_for_comp = job.get("edit_base_img") or job["input_img"]
+                self._layer_base_img = base_for_comp
                 final_img = composite_layer_stack(base_for_comp, self._layers)
                 self._layers_dirty = True
                 self.right_tabs.setCurrentIndex(1)
@@ -5976,15 +6292,40 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             )
             self.right_tabs.setCurrentIndex(1)
             ext = ".png"
-        elif not is_masked and self._layers and edit_kind not in ("map",):
+        elif not is_masked and not is_edit_protected and self._layers and edit_kind not in ("map",):
             # Clear stale masked edit layers when a full-frame Generate or Upscale replaces Result
             self._finish_layer_mask_editing()
             self._layers.clear()
+            self._layer_base_img = None
+            self._layers_synced_to_input = False
             self._layers_dirty = False
             self._refresh_layers_list()
 
+        if is_edit_protected:
+            base_for_comp = job.get("edit_base_img") or job["input_img"]
+            if self._layer_base_img is None:
+                if self._layers and base_for_comp is not job["input_img"]:
+                    self._finish_layer_mask_editing()
+                    self._layers.clear()
+                self._layer_base_img = base_for_comp
+            snippet = str(job.get("label", "") or f"Edit {edit_kind.title()}")[:26]
+            self._add_edit_layer(
+                name=f"E{self._next_layer_id}: {snippet}",
+                result_img=raw_result_img,
+                mask_img=edit_comp_mask,
+                feather_px=max(0, int(job.get("feather_px", 10))),
+                opacity=1.0,
+                prompt=str(job.get("user_prompt", "")),
+                crop_rect=job.get("crop_rect"),
+                crop_base_size=job.get("crop_base_size"),
+            )
+            final_img = composite_layer_stack(self._layer_base_img, self._layers)
+            ext = ".png"
+
         if is_masked:
             if not job.get("is_batch_or_multi"):
+                if self._layer_base_img is None:
+                    self._layer_base_img = job["input_img"]
                 snippet = (str(job.get("user_prompt", "")).strip() or "Masked Edit")[:24]
                 self._add_edit_layer(
                     name=f"L{self._next_layer_id}: {snippet}",
@@ -5996,7 +6337,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                     crop_rect=job.get("crop_rect"),
                     crop_base_size=job.get("crop_base_size"),
                 )
-                final_img = composite_layer_stack(job["input_img"], self._layers)
+                final_img = composite_layer_stack(self._layer_base_img, self._layers)
             else:
                 from .mask_tools import composite_masked_result
 
@@ -6028,6 +6369,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         saved_ok = False
         preserve_png = (
             is_masked
+            or is_edit_protected
             or was_square_padded
             or bool(job.get("force_png_output"))
             or final_img.hasAlphaChannel()
@@ -6066,11 +6408,25 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         history_err: Optional[str] = None
         if saved_ok:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            save_layers = (
+                self._layers
+                if (
+                    (is_masked or is_edit_protected or edit_kind in ("decompose", "cutout"))
+                    and not job.get("is_batch_or_multi")
+                    and self._layers
+                )
+                else None
+            )
+            hist_input_img = (
+                self._layer_base_img
+                if (save_layers and self._layer_base_img is not None and not self._layer_base_img.isNull())
+                else job.get("input_img", self._composed_input_img)
+            )
             try:
                 entry = self._history_manager.add_entry(
                     timestamp=ts,
                     result_path=out_path,
-                    input_qimage=job.get("input_img", self._composed_input_img),
+                    input_qimage=hist_input_img,
                     result_qimage=final_img,
                     prompt=str(job.get("user_prompt", self.prompt_edit.toPlainText())),
                     photorealism=bool(job.get("photorealism", self.photoreal_btn.isChecked())),
@@ -6082,14 +6438,10 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                     input_width=int(job.get("input_width", self._current_input_size[0])),
                     input_height=int(job.get("input_height", self._current_input_size[1])),
                     interaction_id=interaction_id,
-                    layers=(
-                        self._layers
-                        if ((is_masked or edit_kind in ("decompose", "cutout")) and not job.get("is_batch_or_multi") and self._layers)
-                        else None
-                    ),
+                    layers=save_layers,
                     reuse_input_file=(
                         None
-                        if job.get("camera_name")
+                        if (job.get("camera_name") or save_layers)
                         else (
                             self._batch_input_cache_paths.get(str(job.get("batch_id", "")), "")
                             or getattr(self, "_batch_input_cache_path", "")
@@ -6126,13 +6478,26 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             self.new_result_pill_btn.setVisible(False)
             self._switch_to_mode("result")
 
-        if job.get("camera_look_lock") and img_bytes:
+        if job.get("camera_look_lock") and final_img is not None and not final_img.isNull():
             bid = str(job.get("batch_id", "") or "")
-            ref_mime = "image/png" if str(ext or "").lower() == ".png" else "image/jpeg"
-            if bid and bid not in self._camera_batch_locked_refs:
-                self._camera_batch_locked_refs[bid] = (img_bytes, ref_mime)
-            if getattr(self, "_camera_batch_locked_ref_payload", None) is None:
-                self._camera_batch_locked_ref_payload = (img_bytes, ref_mime)
+            origin_cam = str(job.get("camera_name", "") or "").strip()
+            need_bid = bool(bid and bid not in self._camera_batch_locked_refs)
+            need_global = getattr(self, "_camera_batch_locked_ref_payload", None) is None
+            if need_bid or need_global:
+                try:
+                    # Encode the uncropped final_img so Lock Alignment black bars never leak into Look-Lock
+                    clean_ref_bytes, clean_ref_mime = qimage_to_payload_bytes(
+                        final_img, force_png=False
+                    )
+                except Exception:
+                    clean_ref_bytes = img_bytes
+                    clean_ref_mime = "image/png" if str(ext or "").lower() == ".png" else "image/jpeg"
+                if need_bid:
+                    self._camera_batch_locked_refs[bid] = (clean_ref_bytes, clean_ref_mime)
+                    self._camera_batch_locked_origin[bid] = origin_cam
+                if need_global:
+                    self._camera_batch_locked_ref_payload = (clean_ref_bytes, clean_ref_mime)
+                    self._camera_batch_locked_origin_cam = origin_cam
 
         self._record_finished_job(
             job,
@@ -6144,7 +6509,14 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
         if entry is not None:
             self._append_history_item(entry, select=not keep_preview)
-        if not saved_ok:
+        if was_cancelled_late:
+            if saved_ok:
+                self._set_status(
+                    f"Cancelled — saved already-completed image to History ({os.path.basename(out_path)})."
+                )
+            else:
+                self._set_status("Cancelled — received already-completed result.", is_error=True)
+        elif not saved_ok:
             self._set_status("Generated image (warning: could not write to output folder).", is_error=True)
         elif history_err:
             self._set_status(
@@ -6153,7 +6525,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             )
         else:
             self._set_status(f"Saved: {os.path.basename(out_path)}")
-        self._notify_generation_complete(is_batch_end=not bool(self._job_queue))
+        self._notify_generation_complete(is_batch_end=was_cancelled_late or not bool(self._job_queue))
 
     @Slot(str)
     def _on_generation_failed(self, err_msg: str) -> None:
@@ -7038,7 +7410,9 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                     name=f"History #{entry.index}",
                     result_img=img,
                     mask_img=self.preview_canvas.get_mask_image(),
-                    feather_px=self.feather_slider.value(),
+                    feather_px=compute_feather_px_from_mask(
+                        self.preview_canvas.get_mask_image(), float(self.feather_slider.value())
+                    ),
                     opacity=1.0,
                     prompt=entry.prompt,
                     result_path=entry.result_path,
@@ -7139,6 +7513,8 @@ class PortalAIWindow(QtWidgets.QMainWindow):
                 lay.layer_id = self._next_layer_id
                 self._next_layer_id += 1
             self._layers = restored_layers
+            self._layer_base_img = None
+            self._layers_synced_to_input = False
             self._refresh_layers_list()
 
         restored_ops: List[PendingEditOp] = []
@@ -7548,83 +7924,167 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             if r not in combined_refs:
                 combined_refs.append(r)
 
+        vp_channel = (
+            self.channel_combo.currentText()
+            if self.source_combo.currentText() == "Viewport"
+            else VIEWPORT_CHANNELS[0]
+        ) or VIEWPORT_CHANNELS[0]
+        contour_cfg = self._current_contour_settings()
+        use_align = self.pad_square_chk.isChecked()
+        active_model = self.config.model
+
+        # Pre-capture all unique selected cameras upfront, then immediately restore user's viewport
+        captured_by_cam: Dict[str, Dict[str, Any]] = {}
+        failed_cams: List[str] = []
+        orig_vp_state = capture_viewport_state() if is_in_3dsmax() else None
+        try:
+            if is_in_3dsmax():
+                with self._busy_cursor(f"Capturing {len(sel_cams)} camera(s)..."):
+                    for cam_name in sel_cams:
+                        if cam_name in captured_by_cam:
+                            continue
+                        if not set_active_viewport_camera(cam_name):
+                            failed_cams.append(f"{cam_name} (switch failed)")
+                            continue
+                        QtWidgets.QApplication.processEvents()
+                        try:
+                            grab_res = grab_viewport(
+                                self._cache_root,
+                                vp_channel,
+                                contour_settings=contour_cfg,
+                            )
+                            cam_img = (
+                                grab_res.raw_image
+                                if grab_res.raw_image is not None
+                                else QtGui.QImage(grab_res.raw_path)
+                            )
+                            if cam_img is None or cam_img.isNull():
+                                raise RuntimeError("empty capture")
+                            send_img = cam_img
+                            pad_info = None
+                            pad_ratio = ""
+                            if use_align:
+                                send_img, pad_info, pad_ratio = self._pad_for_model(
+                                    cam_img, active_model
+                                )
+                            in_bytes, in_mime = qimage_to_payload_bytes(send_img, force_png=False)
+                            captured_by_cam[cam_name] = {
+                                "input_img": cam_img,
+                                "input_bytes": in_bytes,
+                                "input_mime": in_mime,
+                                "square_pad_info": pad_info,
+                                "padded_ratio": pad_ratio,
+                                "channel": grab_res.channel,
+                                "input_width": cam_img.width(),
+                                "input_height": cam_img.height(),
+                                "send_width": send_img.width(),
+                                "send_height": send_img.height(),
+                            }
+                        except Exception as exc:
+                            failed_cams.append(f"{cam_name} ({exc})")
+        finally:
+            if orig_vp_state is not None:
+                restore_viewport_state(orig_vp_state)
+
+        if is_in_3dsmax() and not captured_by_cam:
+            detail = failed_cams[0] if failed_cams else "unknown error"
+            self._set_status(f"Camera Batch aborted — failed to capture cameras: {detail}", is_error=True)
+            return
+
         jobs: List[Dict[str, Any]] = []
         for cam_name in sel_cams:
+            if is_in_3dsmax() and cam_name not in captured_by_cam:
+                continue
+            cap = captured_by_cam.get(cam_name)
             for v_idx in range(var_count):
                 var_tag = f" #{v_idx + 1}" if var_count > 1 else ""
                 jobs.append(
                     {
                         "camera_name": cam_name,
                         "camera_look_lock": (look_mode == "auto_first"),
-                        "input_img": None,
-                        "input_bytes": None,
-                        "input_mime": "image/png",
+                        "input_img": cap["input_img"] if cap else None,
+                        "input_bytes": cap["input_bytes"] if cap else None,
+                        "input_mime": cap["input_mime"] if cap else "image/png",
                         "geo_ref_bytes": None,
                         "geo_ref_mime": "image/png",
                         "mask_img": None,
                         "mask_bytes": None,
                         "crop_rect": None,
                         "crop_base_size": None,
-                        "square_pad_info": None,
+                        "square_pad_info": cap["square_pad_info"] if cap else None,
+                        "padded_ratio": cap["padded_ratio"] if cap else "",
                         "feather_px": self.feather_slider.value(),
                         "user_prompt": user_prompt,
                         "photorealism": photoreal,
                         "raw_prompt": raw_mode,
                         "upscale_mode": False,
                         "is_batch_or_multi": True,
-                        "model": self.config.model,
+                        "model": active_model,
                         "resolution": res,
                         "thinking_level": self.config.thinking_level,
                         "background_mode": self.config.background_mode,
                         "previous_interaction_id": None,
                         "reference_payloads": list(combined_refs),
                         "source": "Viewport",
-                        "channel": self.channel_combo.currentText() or "Clean Flat + Contours",
+                        "channel": cap["channel"] if cap else vp_channel,
                         "background": self.background_btn.isChecked(),
-                        "input_width": 0,
-                        "input_height": 0,
-                        "send_width": 0,
-                        "send_height": 0,
+                        "input_width": cap["input_width"] if cap else 0,
+                        "input_height": cap["input_height"] if cap else 0,
+                        "send_width": cap["send_width"] if cap else 0,
+                        "send_height": cap["send_height"] if cap else 0,
                         "label": f"{cam_name}{var_tag}",
                     }
                 )
         if jobs:
+            if failed_cams:
+                self._set_status(
+                    f"Captured {len(captured_by_cam)} camera(s) (skipped {len(failed_cams)} failed) — starting batch..."
+                )
             self._enqueue_jobs(jobs)
 
     def _prepare_deferred_camera_job(self, job: Dict[str, Any], camera_name: str) -> bool:
-        """Switch 3ds Max to camera_name, grab viewport, and populate job input payload."""
-        if not set_active_viewport_camera(camera_name):
-            self._set_status(f"Camera Batch: failed to switch to '{camera_name}'.", is_error=True)
-            return False
-        QtWidgets.QApplication.processEvents()
-        if self.source_combo.currentText() != "Viewport":
-            self.source_combo.setCurrentText("Viewport")
-        if not self._on_grab(allow_while_queued=True, confirm_layers=False):
-            self._set_status(f"Camera Batch: failed to grab '{camera_name}'.", is_error=True)
-            return False
-        img = self._composed_input_img
-        if img is None or img.isNull():
-            self._set_status(f"Camera Batch: empty grab for '{camera_name}'.", is_error=True)
-            return False
-        send_img = img
-        pad_info = None
+        """Fallback deferred capture if a queued camera job has no pre-captured payload."""
+        orig_vp_state = capture_viewport_state() if is_in_3dsmax() else None
         try:
-            if self.pad_square_chk.isChecked():
-                send_img, pad_info = pad_image_to_square(img)
-            in_bytes, in_mime = qimage_to_payload_bytes(send_img, force_png=False)
-        except Exception as exc:
-            self._set_status(f"Camera Batch encode error ({camera_name}): {exc}", is_error=True)
-            return False
-        job["input_img"] = img
-        job["input_bytes"] = in_bytes
-        job["input_mime"] = in_mime
-        job["square_pad_info"] = pad_info
-        job["channel"] = self._last_grab_channel
-        job["input_width"] = img.width()
-        job["input_height"] = img.height()
-        job["send_width"] = send_img.width()
-        job["send_height"] = send_img.height()
-        return True
+            if not set_active_viewport_camera(camera_name):
+                self._set_status(f"Camera Batch: failed to switch to '{camera_name}'.", is_error=True)
+                return False
+            QtWidgets.QApplication.processEvents()
+            if self.source_combo.currentText() != "Viewport":
+                self.source_combo.setCurrentText("Viewport")
+            if not self._on_grab(allow_while_queued=True, confirm_layers=False):
+                self._set_status(f"Camera Batch: failed to grab '{camera_name}'.", is_error=True)
+                return False
+            img = self._composed_input_img
+            if img is None or img.isNull():
+                self._set_status(f"Camera Batch: empty grab for '{camera_name}'.", is_error=True)
+                return False
+            send_img = img
+            pad_info = None
+            pad_ratio = ""
+            try:
+                if self.pad_square_chk.isChecked():
+                    send_img, pad_info, pad_ratio = self._pad_for_model(
+                        img, str(job.get("model", self.config.model))
+                    )
+                in_bytes, in_mime = qimage_to_payload_bytes(send_img, force_png=False)
+            except Exception as exc:
+                self._set_status(f"Camera Batch encode error ({camera_name}): {exc}", is_error=True)
+                return False
+            job["input_img"] = img
+            job["input_bytes"] = in_bytes
+            job["input_mime"] = in_mime
+            job["square_pad_info"] = pad_info
+            job["padded_ratio"] = pad_ratio
+            job["channel"] = self._last_grab_channel
+            job["input_width"] = img.width()
+            job["input_height"] = img.height()
+            job["send_width"] = send_img.width()
+            job["send_height"] = send_img.height()
+            return True
+        finally:
+            if orig_vp_state is not None:
+                restore_viewport_state(orig_vp_state)
 
     def _notify_generation_complete(self, *, is_batch_end: bool) -> None:
         if not is_batch_end and not self.config.notify_every_batch_item:
