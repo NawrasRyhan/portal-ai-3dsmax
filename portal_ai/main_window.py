@@ -1525,14 +1525,6 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         self.edit_show_boxes_btn.toggled.connect(lambda checked: self.preview_canvas.set_queued_edits_visible(checked))
         eb_row1.addWidget(self.edit_show_boxes_btn)
 
-        self.edit_protect_outside_chk = QtWidgets.QCheckBox("Protect Outside")
-        self.edit_protect_outside_chk.setToolTip(
-            "Keep untouched pixels 100% original by compositing Edit Studio results inside a "
-            "feathered mask around your selected boxes/objects (saved as a toggleable Edit Layer)"
-        )
-        self.edit_protect_outside_chk.toggled.connect(self._on_edit_protect_outside_toggled)
-        eb_row1.addWidget(self.edit_protect_outside_chk)
-
         self.edit_to_mask_btn = QtWidgets.QPushButton("To Mask")
         self.edit_to_mask_btn.setObjectName("GhostBtn")
         self.edit_to_mask_btn.setToolTip(
@@ -1540,6 +1532,15 @@ class PortalAIWindow(QtWidgets.QMainWindow):
         )
         self.edit_to_mask_btn.clicked.connect(self._on_edit_convert_to_mask)
         eb_row1.addWidget(self.edit_to_mask_btn)
+        eb_row1.addWidget(_vdiv())
+
+        self.edit_protect_outside_chk = QtWidgets.QCheckBox("Protect Outside")
+        self.edit_protect_outside_chk.setToolTip(
+            "Recommended ON: keeps untouched 4K–12K pixels 100% original using a focused 1:1 crop "
+            "and saves your edit as a non-destructive Edit Layer"
+        )
+        self.edit_protect_outside_chk.toggled.connect(self._on_edit_protect_outside_toggled)
+        eb_row1.addWidget(self.edit_protect_outside_chk)
         eb_outer.addLayout(eb_row1)
 
         eb_row2 = _FlowLayout(h_spacing=5, v_spacing=4)
@@ -4704,6 +4705,39 @@ class PortalAIWindow(QtWidgets.QMainWindow):
             else "2K"
         )
         protect_outside = self.edit_protect_outside_chk.isChecked()
+        if not protect_outside:
+            res_max_px = {"1K": 1280, "2K": 2200, "4K": 4200, "8K": 8400}.get(res, 2200)
+            will_downgrade = max(target.width(), target.height()) > int(res_max_px * 1.35)
+            will_clear_layers = bool(self._layers)
+            if will_downgrade or will_clear_layers:
+                reasons: List[str] = []
+                if will_downgrade:
+                    reasons.append(
+                        f"replace your {target.width()}×{target.height()} image with a full-frame {res} render"
+                    )
+                if will_clear_layers:
+                    reasons.append(f"clear {len(self._layers)} active Edit Layer(s)")
+                box = QtWidgets.QMessageBox(self)
+                box.setIcon(QtWidgets.QMessageBox.Warning)
+                box.setWindowTitle("Protect Outside is OFF")
+                box.setText(
+                    f"Running Edit Studio at {res} with 'Protect Outside' OFF will "
+                    f"{' and '.join(reasons)}.\n\n"
+                    "Enable 'Protect Outside' to keep your full original resolution and stack this edit as a layer?"
+                )
+                btn_enable = box.addButton("Enable Protect Outside", QtWidgets.QMessageBox.AcceptRole)
+                btn_full = box.addButton("Continue Full Frame", QtWidgets.QMessageBox.DestructiveRole)
+                btn_cancel = box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+                box.setDefaultButton(btn_enable)
+                exec_dialog(box)
+                clicked = box.clickedButton()
+                if clicked is btn_cancel or clicked is None:
+                    return
+                if clicked is btn_enable:
+                    self.edit_protect_outside_chk.setChecked(True)
+                    protect_outside = True
+                elif clicked is not btn_full:
+                    return
         feather_pct = float(self.feather_slider.value())
         pad_ratio = self.crop_margin_slider.value() / 100.0
         upload_cap = self._payload_max_dim_for_resolution(res)
@@ -6188,6 +6222,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
     @Slot(bytes, str, dict)
     def _on_generation_succeeded(self, img_bytes: bytes, ext: str, meta: dict) -> None:
+        self._elapsed_timer.stop()
         was_cancelled_late = bool(
             (self._cancel_event is not None and self._cancel_event.is_set())
             or (isinstance(meta, dict) and meta.get("cancelled_late"))
@@ -6529,6 +6564,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
     @Slot(str)
     def _on_generation_failed(self, err_msg: str) -> None:
+        self._elapsed_timer.stop()
         self._failed_jobs += 1
         self._record_finished_job(
             self._active_job,
@@ -6544,6 +6580,7 @@ class PortalAIWindow(QtWidgets.QMainWindow):
 
     @Slot()
     def _on_generation_cancelled(self) -> None:
+        self._elapsed_timer.stop()
         self._record_finished_job(
             self._active_job,
             "cancelled",

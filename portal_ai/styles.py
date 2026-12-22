@@ -49,8 +49,45 @@ def _make_chevron_png_bytes(rgb: tuple[int, int, int], size: int = 16) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
-def _ensure_chevron_icon(name: str, rgb: tuple[int, int, int], size: int) -> str:
-    """Write chevron PNG once into local app cache and return Qt QSS url path."""
+def _make_checkmark_png_bytes(rgb: tuple[int, int, int], size: int = 16) -> bytes:
+    """Build a crisp antialiased checkmark PNG using stdlib only."""
+    r, g, b = rgb
+    sc = max(1.0, float(size)) / 16.0
+    p0 = (3.2 * sc, 8.3 * sc)
+    p1 = (6.6 * sc, 11.7 * sc)
+    p2 = (12.8 * sc, 4.5 * sc)
+    half_stroke = 1.15 * sc
+
+    def _dist_seg(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+        vx, vy = bx - ax, by - ay
+        wx, wy = px - ax, py - ay
+        denom = vx * vx + vy * vy
+        t = max(0.0, min(1.0, (wx * vx + wy * vy) / denom)) if denom > 0 else 0.0
+        dx, dy = px - (ax + t * vx), py - (ay + t * vy)
+        return math.hypot(dx, dy)
+
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        py = y + 0.5
+        for x in range(size):
+            px = x + 0.5
+            d = min(_dist_seg(px, py, *p0, *p1), _dist_seg(px, py, *p1, *p2))
+            cov = max(0.0, min(1.0, half_stroke + 0.5 - d))
+            a = int(round(cov * 255))
+            rows.extend((r, g, b, a))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), 9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _ensure_ui_icon(name: str, data_fn) -> str:
+    """Write a generated UI PNG once into local app cache and return Qt QSS url path."""
     local_app = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
     icon_dir = os.path.join(local_app, "PortalAI", "ui_icons")
     path = os.path.join(icon_dir, name)
@@ -58,20 +95,31 @@ def _ensure_chevron_icon(name: str, rgb: tuple[int, int, int], size: int) -> str
         if not os.path.isfile(path):
             os.makedirs(icon_dir, exist_ok=True)
             with open(path, "wb") as fh:
-                fh.write(_make_chevron_png_bytes(rgb, size=size))
+                fh.write(data_fn())
         return path.replace("\\", "/")
     except OSError:
         try:
             fallback = os.path.join(tempfile.gettempdir(), f"portal_ai_{name}")
             if not os.path.isfile(fallback):
                 with open(fallback, "wb") as fh:
-                    fh.write(_make_chevron_png_bytes(rgb, size=size))
+                    fh.write(data_fn())
             return fallback.replace("\\", "/")
         except OSError:
             return ""
 
 
+def _ensure_chevron_icon(name: str, rgb: tuple[int, int, int], size: int) -> str:
+    """Write chevron PNG once into local app cache and return Qt QSS url path."""
+    return _ensure_ui_icon(name, lambda: _make_chevron_png_bytes(rgb, size=size))
+
+
+def _ensure_checkmark_icon(name: str, rgb: tuple[int, int, int], size: int) -> str:
+    """Write checkmark PNG once into local app cache and return Qt QSS url path."""
+    return _ensure_ui_icon(name, lambda: _make_checkmark_png_bytes(rgb, size=size))
+
+
 _CHEVRON_CACHE: dict[int, tuple[str, str]] = {}
+_CHECKMARK_CACHE: dict[int, tuple[str, str]] = {}
 _STYLESHEET_CACHE: dict[float, str] = {}
 
 _DARK_STYLESHEET_TEMPLATE = """
@@ -458,16 +506,35 @@ QRadioButton#SegRadio:disabled {
     color: #54545c;
     background-color: transparent;
 }
-QCheckBox::indicator {
-    width: 14px;
-    height: 14px;
+QCheckBox::indicator, QAbstractItemView::indicator {
+    width: 15px;
+    height: 15px;
     border-radius: 4px;
-    border: 1px solid #52525a;
+    border: 1px solid #5c5c66;
     background-color: #141416;
 }
-QCheckBox::indicator:checked {
-    border: 1px solid #d4d4d8;
-    background-color: #d4d4d8;
+QCheckBox::indicator:hover, QAbstractItemView::indicator:hover {
+    border: 1px solid #8c8c98;
+    background-color: #1d1d21;
+}
+QCheckBox::indicator:checked, QAbstractItemView::indicator:checked {
+    border: 1px solid #e4e4e7;
+    background-color: #e4e4e7;
+    image: url("__CHECKMARK__");
+}
+QCheckBox::indicator:checked:hover, QAbstractItemView::indicator:checked:hover {
+    border: 1px solid #ffffff;
+    background-color: #f4f4f5;
+    image: url("__CHECKMARK__");
+}
+QCheckBox::indicator:disabled, QAbstractItemView::indicator:disabled {
+    border: 1px solid #323238;
+    background-color: #1b1b1e;
+}
+QCheckBox::indicator:checked:disabled, QAbstractItemView::indicator:checked:disabled {
+    border: 1px solid #45454e;
+    background-color: #3a3a42;
+    image: url("__CHECKMARK_DISABLED__");
 }
 QSlider::groove:horizontal {
     height: 4px;
@@ -575,8 +642,21 @@ def get_dark_stylesheet() -> str:
             ),
         )
         _CHEVRON_CACHE[chev_px] = urls
-    raw = _DARK_STYLESHEET_TEMPLATE.replace("__CHEVRON_DOWN__", urls[0]).replace(
-        "__CHEVRON_DOWN_DISABLED__", urls[1]
+    chk_px = max(10, int(round(13 * sc)))
+    chk_urls = _CHECKMARK_CACHE.get(chk_px)
+    if chk_urls is None:
+        chk_urls = (
+            _ensure_checkmark_icon(f"checkbox_check_v1_{chk_px}.png", (20, 20, 24), chk_px),
+            _ensure_checkmark_icon(
+                f"checkbox_check_disabled_v1_{chk_px}.png", (128, 128, 138), chk_px
+            ),
+        )
+        _CHECKMARK_CACHE[chk_px] = chk_urls
+    raw = (
+        _DARK_STYLESHEET_TEMPLATE.replace("__CHEVRON_DOWN__", urls[0])
+        .replace("__CHEVRON_DOWN_DISABLED__", urls[1])
+        .replace("__CHECKMARK__", chk_urls[0])
+        .replace("__CHECKMARK_DISABLED__", chk_urls[1])
     )
     scaled = scale_qss(raw)
     _STYLESHEET_CACHE[sc] = scaled
